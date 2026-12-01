@@ -29,7 +29,7 @@ services:
     environment:
       POSTGRES_DB: trade_scan
       POSTGRES_USER: trade_scan
-      POSTGRES_PASSWORD: trade_scan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-trade_scan}
     volumes: ["postgres_data:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U trade_scan -d trade_scan"]

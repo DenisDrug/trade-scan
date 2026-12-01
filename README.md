@@ -6,7 +6,7 @@ Python 3.12/FastAPI service for market analysis. It stores public OHLCV data and
 
 From the project root, copy `.env.example` to `.env` once, then start the local stack with `docker compose up --build -d`. Apply the database schema with `docker compose exec api alembic upgrade head`. Open the web UI at `http://localhost:8080`; it calls the API through same-origin `/health`, `/symbols`, and `/analyze` routes served by Nginx. The API's port 8000 is bound to localhost for local diagnostics only. `docker compose ps` shows service health and `docker compose logs -f api worker` follows application logs. Stop the stack with `docker compose down`; this keeps the local `postgres_data` volume and its data. Do not add `-v` if you want to retain that data. Restart with `docker compose up -d`.
 
-For a server trial, both web and API host ports are bound to loopback. From your computer, open a private SSH tunnel with `ssh -L 8080:127.0.0.1:8080 vb@148.253.210.198`, then visit `http://localhost:8080`.
+For a server trial, both web and API host ports are bound to loopback. The server `.env` must use a unique `POSTGRES_PASSWORD` matching the password in `DATABASE_URL`; do not reuse the development password. From your computer, open a private SSH tunnel with `ssh -L 8080:127.0.0.1:8080 deploy@148.253.210.198`, then visit `http://localhost:8080`.
 
 ## API
 
