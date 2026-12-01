@@ -912,6 +912,20 @@ a {
   color: var(--signal-ink);
 }
 
+.diagnostic__value--text {
+  font-family: var(--body);
+  font-size: 15px;
+  line-height: 1.35;
+}
+
+.verdict-note {
+  max-width: 62ch;
+  margin-top: 16px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
 .error-copy {
   max-width: 62ch;
   font-size: 15px;

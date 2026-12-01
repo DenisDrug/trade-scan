@@ -105,6 +105,14 @@ const REASONS = {
     title: "Импульс не подтверждён",
     copy: "Для входа не хватает подтверждающей закрытой свечи.",
   },
+  ray_unavailable: {
+    title: "Нет линий тренда",
+    copy: "На старшем таймфрейме не построилось ни одной истинной трендовой линии (ИТ): не хватает подтверждённых экстремумов или линия режет свечи. Это штатный отказ стратегии, а не сбой.",
+  },
+  confirmed_bias_unavailable: {
+    title: "Нет подтверждённой зоны",
+    copy: "Старший тренд определён, но дневная зона Buy/Sell не подтверждена или не совпала с ним. FibDiv не входит без подтверждённой зоны — это штатный отказ стратегии, а не сбой.",
+  },
   correction_unavailable: {
     title: "Нет корректной коррекции",
     copy: "После импульса не сформировалась коррекция, допустимая правилами.",
@@ -117,13 +125,25 @@ const REASONS = {
     title: "Нет подтверждения пробоя",
     copy: "Контртрендовый сценарий требует закрытой свечи подтверждения, её нет.",
   },
+  impulse_unavailable: {
+    title: "Нет импульса для сетки",
+    copy: "На выбранном таймфрейме не нашлось двух свечей, образующих импульс. FibReaction не строит сетку без него.",
+  },
+  break_confirmation_required: {
+    title: "Пробой не подтверждён",
+    copy: "Сетка построена, но пробой не получил нужного числа подтверждений. FibReaction не входит без них.",
+  },
+  no_entry: {
+    title: "Нет точки входа",
+    copy: "Сетка есть, но цена не дала вход по правилам реакции. Сделка не открывается.",
+  },
   young_asset_penalty: {
     title: "Молодой актив",
     copy: "Истории инструмента мало, поэтому итоговый скор снижен.",
   },
   near_trendline_penalty: {
     title: "Близко к трендовой",
-    copy: "Вход находится near трендовой линии, скор снижен.",
+    copy: "Вход находится близко к трендовой линии, поэтому итоговый скор снижен.",
   },
   evidence_scored: {
     title: "Скор посчитан",
@@ -269,13 +289,34 @@ function formatTimestamp(value) {
   return `${stamp} UTC`;
 }
 
+function formatTrendTimeframe(value) {
+  const raw = String(value || "").toUpperCase();
+  if (raw === "1M") return "1M (месяц)";
+  if (raw === "1W") return "1W (неделя)";
+  return raw || "—";
+}
+
+function formatZone(value) {
+  const zone = String(value || "").toLowerCase();
+  if (zone === "buy") return "Buy (покупка)";
+  if (zone === "sell") return "Sell (продажа)";
+  return "не определена";
+}
+
 function reasonInfo(code) {
   if (code && REASONS[code]) return REASONS[code];
   const raw = String(code || "no_trade");
+  if (raw.startsWith("contradiction:")) {
+    const label = raw.slice("contradiction:".length).replaceAll("_", " ");
+    return {
+      title: `Противоречие: ${label}`,
+      copy: "Confluence нашёл противоречие в подтверждениях. Итоговый скор снижен; проверьте, что спорит с сетапом.",
+    };
+  }
   const readable = raw.includes(" ") ? raw : raw.replaceAll("_", " ");
   return {
     title: readable.charAt(0).toUpperCase() + readable.slice(1),
-    copy: "Стратегия вернула этот код без дополнительного описания.",
+    copy: "Это штатный отказ стратегии, а не сбой. Для кода пока нет подробного русского описания — смотрите технический код причины.",
   };
 }
 
@@ -424,13 +465,16 @@ function renderTrade(payload) {
 function renderReject(payload) {
   const result = payload.result;
   const signal = result.signal && typeof result.signal === "object" ? result.signal : {};
+  const meta = signal.metadata && typeof signal.metadata === "object" ? signal.metadata : {};
   const risk = (result.risk && typeof result.risk === "object" ? result.risk : null)
-    || (signal.metadata && typeof signal.metadata === "object" ? signal.metadata.risk : null)
+    || (meta.risk && typeof meta.risk === "object" ? meta.risk : null)
     || {};
   const reason = result.reason || risk.reason || "no_trade";
   const info = reasonInfo(reason);
   const direction = String(signal.direction || "").toLowerCase();
   const rr = numberOrNull(risk.rr);
+  const trendTf = typeof meta.trend_timeframe === "string" ? meta.trend_timeframe : "";
+  const hasZone = Object.prototype.hasOwnProperty.call(meta, "bias");
 
   prepareVerdict("reject", "Без сделки");
   setVerdictMarket(payload.symbol, payload.timeframe);
@@ -445,6 +489,12 @@ function renderReject(payload) {
   const hasDirection = direction === "long" || direction === "short";
   $("reject-direction-wrap").hidden = !hasDirection;
   if (hasDirection) setText("reject-direction", direction.toUpperCase());
+
+  $("reject-trend-wrap").hidden = !trendTf;
+  if (trendTf) setText("reject-trend", formatTrendTimeframe(trendTf));
+
+  $("reject-zone-wrap").hidden = !hasZone;
+  if (hasZone) setText("reject-zone", formatZone(meta.bias));
 
   renderReasons(
     collectReasons(
