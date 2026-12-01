@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#dfe4df">
+  <meta name="trade-scan-api" content="">
+  <title>Trade Scan — проверка сетапа</title>
+  <meta name="description" content="Проверка FibDiv-сетапа по закрытым свечам: вход, стоп, цели и причина отказа.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%2317201d'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23dfe4df' stroke-width='1.5'/%3E%3Cpath d='M16 3v26M3 16h26' stroke='%23cf3f1c' stroke-width='1.5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#scan-form">Перейти к форме</a>
+  <p class="sr-only" id="announcer" aria-live="polite" aria-atomic="true"></p>
+
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Trade Scan — на главную">
+      <svg class="brand__mark" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="7.25"></circle>
+        <path d="M12 1v22M1 12h22"></path>
+      </svg>
+      <span>trade scan</span>
+    </a>
+    <div class="topbar__meta">
+      <span class="clock" id="utc-clock">--:--:-- UTC</span>
+      <span class="api" id="api-state" data-state="checking">
+        <span class="api__dot" aria-hidden="true"></span>
+        <span id="api-label">Проверяем API</span>
+      </span>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="rail">
+      <div class="rail__head">
+        <h1>Новый скан</h1>
+        <p>Один рынок и один таймфрейм. Расчёт идёт по закрытым свечам.</p>
+      </div>
+
+      <form id="scan-form" novalidate>
+        <div class="field field--symbol">
+          <label for="symbol">Монета</label>
+          <div class="select">
+            <select id="symbol" name="symbol">
+              <option>BTC/USDT</option>
+              <option>ETH/USDT</option>
+              <option>SOL/USDT</option>
+              <option>BNB/USDT</option>
+              <option>XRP/USDT</option>
+              <option>DOGE/USDT</option>
+              <option>ADA/USDT</option>
+              <option>AVAX/USDT</option>
+              <option>LINK/USDT</option>
+              <option>TON/USDT</option>
+              <option>TRX/USDT</option>
+              <option>DOT/USDT</option>
+            </select>
+            <span class="select__chevron" aria-hidden="true"></span>
+          </div>
+        </div>
+
+        <fieldset class="field field--tf">
+          <legend>Таймфрейм</legend>
+          <div class="tf-grid">
+            <label class="tf"><input type="radio" name="timeframe" value="1h" checked><span>1h</span></label>
+            <label class="tf"><input type="radio" name="timeframe" value="2h"><span>2h</span></label>
+            <label class="tf"><input type="radio" name="timeframe" value="4h"><span>4h</span></label>
+            <label class="tf"><input type="radio" name="timeframe" value="6h"><span>6h</span></label>
+            <label class="tf"><input type="radio" name="timeframe" value="12h"><span>12h</span></label>
+            <label class="tf"><input type="radio" name="timeframe" value="1d"><span>1d</span></label>
+            <label class="tf"><input type="radio" name="timeframe" value="1w"><span>1w</span></label>
+          </div>
+          <p class="hint">FibDiv работает от 1h: младшие таймфреймы стратегия не берёт.</p>
+        </fieldset>
+
+        <div class="field field--deposit">
+          <label for="deposit">Депозит, USDT</label>
+          <input id="deposit" name="deposit" type="number" value="1000" min="1" step="100" inputmode="decimal" autocomplete="off">
+          <p class="hint">Риск на сделку — 1%. Депозит нужен для расчёта размера позиции.</p>
+        </div>
+
+        <button class="run-button" id="run-button" type="submit">Запустить анализ</button>
+        <p class="form-error" id="form-error" role="alert" hidden></p>
+      </form>
+
+      <div class="rail__foot">
+        <p>Аналитика, не финансовый совет. Ордера не отправляются.</p>
+      </div>
+    </aside>
+
+    <main class="stage" id="stage">
+      <section class="state state--idle" data-state="idle" aria-labelledby="idle-title">
+        <div class="idle">
+          <div class="scope" aria-hidden="true">
+            <span class="scope__ticks"></span>
+            <span class="scope__cross"></span>
+            <span class="scope__sweep"></span>
+            <span class="scope__center"></span>
+          </div>
+          <div class="idle__copy">
+            <h2 id="idle-title">Сначала скан.<br>Потом вход.</h2>
+            <p class="lede">Выберите рынок и таймфрейм. FibDiv проверит структуру на закрытых свечах, построит сетку Фибоначчи и отсеет сетапы по R:R и новостному риску.</p>
+            <dl class="checks">
+              <div>
+                <dt>Закрытые свечи</dt>
+                <dd>Открытая свеча не участвует в расчёте.</dd>
+              </div>
+              <div>
+                <dt>Жёсткие фильтры</dt>
+                <dd>R:R не ниже 3:1, направление и новостной риск.</dd>
+              </div>
+              <div>
+                <dt>Без сделки — тоже ответ</dt>
+                <dd>Причина отказа показывается кодом и объяснением.</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </section>
+
+      <section class="state state--running" data-state="running" aria-labelledby="running-title" hidden>
+        <div class="running">
+          <div class="scope scope--active" aria-hidden="true">
+            <span class="scope__ticks"></span>
+            <span class="scope__cross"></span>
+            <span class="scope__sweep"></span>
+            <span class="scope__center"></span>
+          </div>
+          <div class="running__copy">
+            <p class="running__market"><span id="run-symbol">BTC/USDT</span><span class="market__tf" id="run-tf">1h</span></p>
+            <h2 id="running-title">Сканируем<br>закрытые свечи</h2>
+            <p class="running__status"><span class="running__pulse" aria-hidden="true"></span><span id="run-status">В очереди</span></p>
+            <p class="running__elapsed"><span id="run-elapsed">0,0</span> с</p>
+            <button class="text-button" id="cancel-scan" type="button">Прекратить ожидание</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="state state--result" data-state="result" hidden>
+        <article class="verdict" id="verdict" aria-labelledby="verdict-title">
+          <header class="verdict__head">
+            <div class="verdict__topline">
+              <span class="verdict__tag" id="verdict-tag">Сделка</span>
+              <span class="verdict__time" id="verdict-time"></span>
+            </div>
+            <p class="verdict__market"><span id="verdict-symbol">BTC/USDT</span><span class="market__tf" id="verdict-tf">1h</span></p>
+            <h2 id="verdict-title">LONG</h2>
+            <p class="verdict__copy" id="verdict-copy"></p>
+          </header>
+
+          <div class="verdict__body" id="trade-body">
+            <section class="ladder" aria-label="Уровни сделки">
+              <div class="level level--entry" id="row-entry">
+                <span class="level__label">Вход</span>
+                <strong class="level__value" id="level-entry">—</strong>
+                <span class="level__dist" id="level-entry-dist"></span>
+              </div>
+              <div class="level level--stop" id="row-stop">
+                <span class="level__label">Стоп</span>
+                <strong class="level__value" id="level-stop">—</strong>
+                <span class="level__dist" id="level-stop-dist"></span>
+              </div>
+              <div class="level level--target" id="row-tp1">
+                <span class="level__label">Цель 1</span>
+                <strong class="level__value" id="level-tp1">—</strong>
+                <span class="level__dist" id="level-tp1-dist"></span>
+              </div>
+              <div class="level level--target" id="row-tp2">
+                <span class="level__label">Цель 2</span>
+                <strong class="level__value" id="level-tp2">—</strong>
+                <span class="level__dist" id="level-tp2-dist"></span>
+              </div>
+            </section>
+
+            <aside class="metrics" aria-label="Параметры сделки">
+              <div class="metric">
+                <span class="metric__label">R:R</span>
+                <strong class="metric__value" id="metric-rr">—</strong>
+              </div>
+              <div class="metric">
+                <span class="metric__label" id="metric-position-label">Позиция</span>
+                <strong class="metric__value" id="metric-position">—</strong>
+              </div>
+              <div class="metric">
+                <span class="metric__label">Риск, USDT</span>
+                <strong class="metric__value" id="metric-risk">—</strong>
+              </div>
+              <div class="metric">
+                <span class="metric__label">Уверенность</span>
+                <strong class="metric__value" id="metric-confidence">—</strong>
+              </div>
+              <div class="metric" id="metric-score-wrap" hidden>
+                <span class="metric__label">Confluence</span>
+                <strong class="metric__value" id="metric-score">—</strong>
+              </div>
+            </aside>
+          </div>
+
+          <div class="verdict__body verdict__body--reject" id="reject-body" hidden>
+            <div class="diagnostics">
+              <div class="diagnostic">
+                <span class="diagnostic__label">Код причины</span>
+                <code class="diagnostic__code" id="reject-code">—</code>
+              </div>
+              <div class="diagnostic" id="reject-rr-wrap" hidden>
+                <span class="diagnostic__label">R:R сетапа</span>
+                <strong class="diagnostic__value" id="reject-rr">—</strong>
+              </div>
+              <div class="diagnostic" id="reject-direction-wrap" hidden>
+                <span class="diagnostic__label">Направление</span>
+                <strong class="diagnostic__value" id="reject-direction">—</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="verdict__body verdict__body--error" id="error-body" hidden>
+            <p class="error-copy" id="error-copy"></p>
+            <p class="error-code">Ответ API: <code id="error-code">—</code></p>
+          </div>
+
+          <section class="reasons" id="reasons-block" aria-labelledby="reasons-title">
+            <h3 id="reasons-title">Что проверил скан</h3>
+            <ul class="reason-list" id="reason-list"></ul>
+          </section>
+
+          <section class="news" id="news-block" aria-labelledby="news-title" hidden>
+            <h3 id="news-title">Новостной контекст</h3>
+            <div class="news__strip">
+              <span class="news__item" id="news-risk-wrap">Риск: <strong id="news-risk">—</strong></span>
+              <span class="news__item" id="news-bias-wrap">Фон: <strong id="news-bias">—</strong></span>
+              <span class="news__item" id="news-freshness-wrap">Свежесть: <strong id="news-freshness">—</strong></span>
+              <span class="news__item" id="news-count-wrap">Новостей: <strong id="news-count">0</strong></span>
+            </div>
+          </section>
+
+          <footer class="verdict__foot">
+            <span>Расчёт по закрытым свечам</span>
+            <span>Не финансовый совет</span>
+          </footer>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <noscript>
+    <p class="noscript">Для запуска анализа нужен JavaScript.</p>
+  </noscript>
+</body>
+</html>

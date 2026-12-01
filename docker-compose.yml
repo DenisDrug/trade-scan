@@ -1,0 +1,60 @@
+services:
+  api:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    env_file: .env
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+  worker:
+    build: .
+    command: arq app.worker.WorkerSettings
+    env_file: .env
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import glob,os,socket; assert any(b'arq' in open(p,'rb').read() and b'app.worker.WorkerSettings' in open(p,'rb').read() for p in glob.glob('/proc/[0-9]*/cmdline')); s=socket.create_connection(('redis',6379),2); s.sendall(b'PING\\r\\n'); assert b'PONG' in s.recv(16)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: trade_scan
+      POSTGRES_USER: trade_scan
+      POSTGRES_PASSWORD: trade_scan
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trade_scan -d trade_scan"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  web:
+    image: nginx:1.27-alpine
+    volumes:
+      - "./web:/usr/share/nginx/html:ro"
+      - "./web/nginx.conf:/etc/nginx/conf.d/default.conf:ro"
+    ports: ["127.0.0.1:8080:80"]
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+volumes:
+  postgres_data:
