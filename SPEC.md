@@ -47,8 +47,8 @@
 providers/    DataProvider (ccxt, архив, деривативы, ликвидации, новости, макро)
 indicators/   EMA, RSI, MACD, BB, ATR, VWAP, Volume Profile, OBV, CVD, Supertrend, Ichimoku
 strategies/
-  fibdiv/         trend.py, trendlines.py, zones.py, grid.py, signals.py   (docs/strategies/fibdiv.md)
-  fib_reaction/   impulse.py, grid.py, signals.py                         (docs/strategies/fib_reaction.md)
+  fibdiv/         trend.py, trendlines.py, zones.py, grid.py, signals.py   (fibdiv.md)
+  fib_reaction/   impulse.py, grid.py, signals.py                         (fib_reaction.md)
   smc/            структура, OB, FVG, ликвидность, Premium/Discount
   elliott/        зигзаг + правила валидности + альтернативный счёт
 news/         сбор, дедупликация, сентимент, news_risk
@@ -67,8 +67,8 @@ StrategySignal: strategy, direction (long|short|none), entry, sl, tp[], confiden
 
 ## 5. Стратегии
 
-- **FibDiv** — основная, полная спецификация в `docs/strategies/fibdiv.md`.
-- **Манипуляция на часе** — полная спецификация в `docs/strategies/fib_reaction.md`.
+- **FibDiv** — основная, полная спецификация в `fibdiv.md`.
+- **Манипуляция на часе** — полная спецификация в `fib_reaction.md`.
 - **Smart Money:** структура рынка (HH/HL/LH/LL, BOS, CHoCH), Order Blocks, FVG, ликвидность (equal highs/lows, sweep), Premium/Discount. Формальные правила уточняются отдельным документом перед реализацией.
 - **Волны Эллиотта:** зигзаг + правила валидности (волна 2 не ниже старта 1; волна 3 не самая короткая; волна 4 не заходит в зону волны 1), альтернативный счёт и уровень инвалидации. Низкий вес в скоринге.
 - **Индикаторы подтверждения:** EMA 20/50/200, RSI/MACD (в т. ч. дивергенции), Bollinger, ATR, VWAP, Volume Profile (POC/VAH/VAL), OBV, CVD, Supertrend, Ichimoku, funding/OI/long-short, ликвидации.

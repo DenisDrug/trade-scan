@@ -31,6 +31,10 @@ Local behavior tests: `.venv/bin/pytest -q tests/test_fib_reaction.py tests/test
 
 The worker fetches public OHLCV through ccxt, trying Binance, Bybit, then OKX. Stored candles are unique by symbol, timeframe, and timestamp; requests ask providers for data after the latest cached candle and upsert only new data. Exchange limits and transient retries are configurable. No exchange credentials are supported or needed.
 
+## Checks
+
+Create the local environment with Python 3.12 and the declared dev dependencies: `python3.12 -m venv .venv && .venv/bin/python -m pip install -e '.[dev]'`. From the project root, run `.venv/bin/python -m pytest -q -p no:cacheprovider`, `.venv/bin/python -m mypy app`, and `.venv/bin/ruff check .`. These same three commands run in GitHub Actions on every push and pull request (`.github/workflows/ci.yml`, Python 3.12). Migration files under `migrations/` are exempt from the `E501` and `I001` style rules to keep applied revisions unchanged.
+
 ## Configuration
 
 All runtime settings are environment variables documented in `.env.example`. Compose's local PostgreSQL credentials are development defaults only; replace them for non-local use. `WEB_ORIGINS` controls which browser origins may call the API. No secrets or API keys are included.

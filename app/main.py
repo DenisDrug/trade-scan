@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Annotated
 from uuid import UUID
 
 from arq import create_pool
@@ -25,6 +26,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await pool.close()
 
 
+DbSession = Annotated[Session, Depends(get_session)]
+
 app = FastAPI(title="Trade Scan API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
@@ -35,7 +38,7 @@ app.add_middleware(
 
 
 @app.get("/health", response_model=None)
-def health(session: Session = Depends(get_session)) -> JSONResponse:
+def health(session: DbSession) -> JSONResponse:
     session.execute(text("SELECT 1"))
     client = Redis.from_url(settings.redis_url)
     try:
@@ -54,15 +57,13 @@ def health(session: Session = Depends(get_session)) -> JSONResponse:
 
 
 @app.get("/symbols")
-def symbols(session: Session = Depends(get_session)) -> list[dict[str, object]]:
+def symbols(session: DbSession) -> list[dict[str, object]]:
     records = session.scalars(select(Symbol).where(Symbol.active.is_(True)).order_by(Symbol.symbol))
     return [{"symbol": row.symbol, "base": row.base, "quote": row.quote} for row in records]
 
 
 @app.post("/analyze", response_model=AnalyzeAccepted, status_code=202)
-async def analyze(
-    request: AnalyzeRequest, session: Session = Depends(get_session)
-) -> AnalyzeAccepted:
+async def analyze(request: AnalyzeRequest, session: DbSession) -> AnalyzeAccepted:
     if "/" not in request.symbol or len(request.symbol.split("/")) != 2:
         raise HTTPException(status_code=422, detail="symbol must use BASE/QUOTE format")
     record = Analysis(
@@ -84,7 +85,7 @@ async def analyze(
 
 
 @app.get("/analyze/{analysis_id}", response_model=AnalysisResponse)
-def get_analysis(analysis_id: UUID, session: Session = Depends(get_session)) -> Analysis:
+def get_analysis(analysis_id: UUID, session: DbSession) -> Analysis:
     result = session.get(Analysis, analysis_id)
     if result is None:
         raise HTTPException(status_code=404, detail="analysis not found")

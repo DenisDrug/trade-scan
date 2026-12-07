@@ -26,7 +26,9 @@ def client(body: str | bytes, *, status: int = 200) -> httpx.AsyncClient:
 
 @async_test
 async def test_rss_atom_normalization_vader_sentiment_and_dedupe() -> None:
-    xml = f"""<rss><channel><item><title> Bitcoin surges </title><description>Investors celebrate strong gains</description><link>https://EXAMPLE.com/a?utm_x=z</link><pubDate>{RECENT}</pubDate></item>
+    xml = f"""<rss><channel><item><title> Bitcoin surges </title>
+    <description>Investors celebrate strong gains</description>
+    <link>https://EXAMPLE.com/a?utm_x=z</link><pubDate>{RECENT}</pubDate></item>
     <item><title>bitcoin surges</title><link>https://example.com/a</link><pubDate>{RECENT}</pubDate></item></channel></rss>"""
     atom = f"""<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Atom story</title>
       <link href="https://example.com/b"/><updated>{RECENT}</updated></entry></feed>"""
