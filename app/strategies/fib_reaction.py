@@ -1,6 +1,6 @@
 """Deterministic, indicator-free core for the Fib Reaction strategy."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -52,6 +52,7 @@ def analyze(
     risk_pct: float,
     shorts_enabled: bool = False,
     confirmations: ConfirmationFlags | None = None,
+    confirmation_provider: Callable[[Sequence[Mapping[str, Any]]], ConfirmationFlags] | None = None,
     min_rr: float = 3.0,
     break_confirmations_required: int = 1,
     sl_buffer_atr: float = 0.1,
@@ -104,7 +105,10 @@ def analyze(
         if low <= grid[0.5]:
             break
 
-    flags = confirmations or ConfirmationFlags()
+    if confirmation_provider is not None:
+        flags = confirmation_provider(source_rows)
+    else:
+        flags = confirmations or ConfirmationFlags()
     last = source_rows[-1]
     if float(last["low"]) <= grid[2] and float(last["high"]) >= grid[1.618]:
         if flags.count() < break_confirmations_required:

@@ -30,6 +30,7 @@ from app.news.context import (
 )
 from app.news.macro_config import load_macro_events
 from app.news.sentiment import classify_sentiment
+from app.patterns.confirmations import detect_confirmations
 from app.providers.ccxt_provider import CCXTProvider
 from app.strategies.contracts import StrategySignal
 from app.strategies.fib_reaction import analyze as analyze_fib_reaction
@@ -318,6 +319,7 @@ async def run_analysis(ctx: dict[str, object], analysis_id: str) -> None:
 
             provider = CCXTProvider()
             records: dict[str, list[dict[str, object]]] = {}
+            closed_records: dict[str, list[dict[str, object]]] = {}
             now = datetime.now(UTC)
             news, source_metadata = await _news_context(now, session)
             for timeframe in _timeframes(analysis.timeframe):
@@ -368,10 +370,12 @@ async def run_analysis(ctx: dict[str, object], analysis_id: str) -> None:
                     }
                     for row in cached
                 ] + [dict(row) for row in fresh]
+                records[timeframe] = records[timeframe][-500:]
+                closed_records[timeframe] = list(records[timeframe])
                 if timeframe == analysis.timeframe:
                     open_rows = [row for row in fetched if row not in fetched_closed]
                     records[timeframe].extend(dict(row) for row in open_rows[-1:])
-                records[timeframe] = records[timeframe][-500:]
+                    records[timeframe] = records[timeframe][-500:]
             strategy_name = getattr(analysis, "strategy", "fibdiv")
             if strategy_name == "fibdiv":
                 analysis.result = analyze(
@@ -387,9 +391,10 @@ async def run_analysis(ctx: dict[str, object], analysis_id: str) -> None:
                 analysis.result = analyze_fib_reaction(
                     symbol=analysis.symbol,
                     timeframe=analysis.timeframe,
-                    candles=records,
+                    candles=closed_records,
                     deposit=analysis.deposit,
                     risk_pct=analysis.risk_pct,
+                    confirmation_provider=detect_confirmations,
                     now=now,
                 )
             else:
