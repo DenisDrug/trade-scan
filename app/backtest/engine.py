@@ -362,6 +362,9 @@ def run_backtest(
         if key == last_attempted:
             continue
         last_attempted = key
+        if event.index + 1 >= len(work):
+            rejections.append(SetupRejection(time=event.time, reason="no_next_bar"))
+            continue
         trade = simulate_trade(
             signal=event.signal,
             bars=work,

@@ -91,6 +91,20 @@ def test_no_lookahead_future_bars_do_not_change_earlier_decisions() -> None:
         assert evaluate_bar(config, full, index) == evaluate_bar(config, shocked_frames, index)
 
 
+def test_run_backtest_is_reproducible() -> None:
+    config = fib_reaction_config()
+    first = run_backtest(config, {"1h": break_bars()})
+    second = run_backtest(config, {"1h": break_bars()})
+    assert first == second
+
+
+def test_signal_on_the_last_bar_is_logged_as_no_next_bar() -> None:
+    config = fib_reaction_config()
+    result = run_backtest(config, {"1h": break_bars()[:3]})
+    assert result.trades == []
+    assert [(item.reason, item.rr) for item in result.rejections] == [("no_next_bar", None)]
+
+
 def test_full_and_truncated_runs_keep_closed_trades_identical() -> None:
     config = fib_reaction_config()
     full = run_backtest(config, {"1h": break_bars()})
