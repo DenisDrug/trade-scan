@@ -317,7 +317,15 @@ def analyze(
     risk_pct: float,
     save: bool = False,
     now: datetime | None = None,
+    min_rr: float | None = None,
+    fee_rate: float | None = None,
+    slippage_rate: float | None = None,
 ) -> dict[str, Any]:
+    risk_min_rr = settings.default_min_rr if min_rr is None else min_rr
+    risk_fee_rate = settings.default_fee_rate if fee_rate is None else fee_rate
+    risk_slippage_rate = (
+        settings.default_slippage_rate if slippage_rate is None else slippage_rate
+    )
     tf = timeframe.upper()
     if tf not in {"1H", "2H", "4H", "6H", "12H", "1D", "1W"}:
         return no_trade("worker_timeframe_below_1h", timeframe=timeframe)
@@ -531,9 +539,9 @@ def analyze(
         final_target=target,
         deposit=float(deposit),
         risk_pct=risk_pct,
-        min_rr=settings.default_min_rr,
-        fee_rate=settings.default_fee_rate,
-        slippage_rate=settings.default_slippage_rate,
+        min_rr=risk_min_rr,
+        fee_rate=risk_fee_rate,
+        slippage_rate=risk_slippage_rate,
     )
     risk = {
         "accepted": risk_result.accepted,
@@ -541,8 +549,8 @@ def analyze(
         "position_size": risk_result.position_size,
         "risk_amount": risk_result.risk_amount,
         "reason": risk_result.reason,
-        "fee_rate": settings.default_fee_rate,
-        "slippage_rate": settings.default_slippage_rate,
+        "fee_rate": risk_fee_rate,
+        "slippage_rate": risk_slippage_rate,
     }
     if not risk_result.accepted:
         return no_trade(
@@ -555,7 +563,9 @@ def analyze(
         timeframe=timeframe,
         deposit=float(deposit),
         risk_pct=risk_pct,
-        min_rr=settings.default_min_rr,
+        min_rr=risk_min_rr,
+        fee_rate=risk_fee_rate,
+        slippage_rate=risk_slippage_rate,
         save=save,
     )
     if signal is None:

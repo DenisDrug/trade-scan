@@ -14,6 +14,7 @@ For a server trial, both web and API host ports are bound to loopback. The serve
 - `GET /symbols` — cached symbols.
 - `POST /analyze` — `{ "symbol": "BTC/USDT", "timeframe": "1h", "deposit": 1000, "risk_pct": 0.01, "strategy": "fibdiv", "save": false }`; a positive `deposit` is required for Risk Engine position sizing. Strategy defaults to `fibdiv` and may be `fib_reaction`. Save remains FibDiv-only. Returns a queued analysis ID and enqueues an ARQ task.
 - `GET /analyze/{id}` — `queued`, `running`, `completed`, or `failed` analysis, including the persisted `save` option. FibDiv Save mode targets TP1 at 1R, TP2 at D, and moves the remaining stop to entry after TP1; the R:R gate always uses D.
+- `GET /backtest/{symbol}` — latest persisted backtest metrics per `(strategy, timeframe)`. Accepts `BTC/USDT` and `BTC-USDT`; returns an empty list when no run exists.
 
 ## Web UI
 
@@ -33,6 +34,37 @@ Strategy selection is persisted by migration `0003_analysis_strategy` (after `00
 Without sufficient flags a break setup is withheld; the core does not fabricate confirmations. Indicators (`app/indicators/`) include ATR, EMA, Wilder RSI, and MACD.
 
 Local behavior tests: `.venv/bin/pytest -q tests/test_fib_reaction.py tests/test_save_mode.py tests/test_worker.py`. Migration files are not applied automatically by the application.
+
+## Backtest (stage 6)
+
+`app.backtest` reuses the production strategies instead of a second implementation. `run_backtest(config, candles)` replays the working timeframe bar by bar. At the close of each bar it calls `fibdiv.analyze` or `fib_reaction.analyze` with only rows whose `bar_close` has passed; a partial daily, weekly, or monthly bar never enters a decision. `evaluate_bar` exposes the same decision for causality tests. When higher-timeframe candles are not supplied, the engine resamples them from the working rows, so long FibDiv histories need enough working bars.
+
+Signals are generated at a closed bar and filled at the next bar's open with slippage. The engine keeps one simulated position per strategy, skips a repeated identical setup key, and checks the stop before any target when a single bar spans both levels. FibDiv Save mode exits half at TP1, moves the remaining stop to breakeven, and exits the rest at TP2. Fees and slippage use `DEFAULT_FEE_RATE` and `DEFAULT_SLIPPAGE_RATE`; `run_backtest` may override them, and the same values are passed to the FibDiv R:R gate.
+
+Each run stores:
+
+- winrate, profit factor, expectancy in R, net PnL and R, average win/loss R, max drawdown (amount and percent), and max losing streak;
+- a UTC session split (`asia` 00–08, `london` 08–16, `new_york` 16–24);
+- in-sample and out-of-sample metric blocks split by entry bar at `in_sample_ratio` (0.7 by default);
+- counts of every `no_trade` reason and every Risk Engine rejection with time, reason, and R:R.
+
+`run_stored_backtest(session, config, candle_limit=5000)` loads cached working-timeframe candles, runs the engine, and writes one `backtest_runs` row plus its `backtest_trades`. Rejections are stored as JSONB on the run, because a rejected setup is not a trade. The schema is migration `0006_backtest` after `0005_news_sentiment`; like the earlier migrations it is created but not applied by the agent. `GET /backtest/{symbol}` returns the newest run per strategy and timeframe, plus `best`: the run with the highest `expectancy_r` among runs that contain at least one trade.
+
+Example:
+
+```python
+from app.backtest import BacktestConfig, run_backtest
+
+result = run_backtest(
+    BacktestConfig(symbol="BTC/USDT", timeframe="1h", strategy="fib_reaction", deposit=1000),
+    {"1h": hourly_rows},
+)
+print(result.metrics["winrate"], result.metrics["expectancy_r"])
+```
+
+For stored candles, run `.venv/bin/python -m app.backtest.cli --symbol BTC/USDT --timeframe 1h --strategy fib_reaction --candle-limit 5000`. The command reads the database, writes the run, and prints its metrics; it makes no exchange requests.
+
+Limitations: the split is a single in-sample/out-of-sample pass, not parameter optimization across walk-forward folds; fills use the next open rather than a limit order at the signal price; breakeven is activated on the bar after TP1; and there is no backtest web screen or scheduled job. Tests use synthetic bars and never read the database.
 
 The worker fetches public OHLCV through ccxt, trying Binance, Bybit, then OKX. Stored candles are unique by symbol, timeframe, and timestamp; requests ask providers for data after the latest cached candle and upsert only new data. Exchange limits and transient retries are configurable. No exchange credentials are supported or needed.
 

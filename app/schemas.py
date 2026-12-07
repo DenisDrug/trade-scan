@@ -37,3 +37,22 @@ class AnalysisResponse(BaseModel):
     result: dict[str, Any] | None
     error: str | None
     created_at: datetime
+
+
+class BacktestRunSummary(BaseModel):
+    model_config = {"from_attributes": True}
+
+    id: UUID
+    symbol: str
+    timeframe: str
+    strategy: str
+    params: dict[str, Any]
+    metrics: dict[str, Any]
+    created_at: datetime
+
+
+class BacktestResponse(BaseModel):
+    symbol: str
+    runs: list[BacktestRunSummary]
+    best: BacktestRunSummary | None = None
+    selection_metric: str = "expectancy_r"

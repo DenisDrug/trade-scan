@@ -187,6 +187,8 @@ class ABCDGrid:
         deposit: float = 10_000,
         risk_pct: float = 0.01,
         min_rr: float = 3.0,
+        fee_rate: float = 0.001,
+        slippage_rate: float = 0.0005,
     ) -> StrategySignal | None:
         target = self.target()
         if self.state != GridState.ACTIVE or self.c is None or target is None:
@@ -202,6 +204,8 @@ class ABCDGrid:
             deposit=deposit,
             risk_pct=risk_pct,
             min_rr=min_rr,
+            fee_rate=fee_rate,
+            slippage_rate=slippage_rate,
         )
         if not risk_result.accepted:
             return None

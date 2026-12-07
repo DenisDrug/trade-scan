@@ -12,10 +12,17 @@ from redis import Redis
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from app.backtest.store import get_latest_runs, normalize_symbol
 from app.config import settings
 from app.db import get_session
 from app.models import Analysis, Symbol
-from app.schemas import AnalysisResponse, AnalyzeAccepted, AnalyzeRequest
+from app.schemas import (
+    AnalysisResponse,
+    AnalyzeAccepted,
+    AnalyzeRequest,
+    BacktestResponse,
+    BacktestRunSummary,
+)
 
 
 @asynccontextmanager
@@ -90,3 +97,22 @@ def get_analysis(analysis_id: UUID, session: DbSession) -> Analysis:
     if result is None:
         raise HTTPException(status_code=404, detail="analysis not found")
     return result
+
+
+@app.get("/backtest/{symbol:path}", response_model=BacktestResponse)
+def backtest(symbol: str, session: DbSession) -> BacktestResponse:
+    normalized = normalize_symbol(symbol)
+    if not normalized:
+        raise HTTPException(status_code=422, detail="symbol is required")
+    runs = [
+        BacktestRunSummary.model_validate(record)
+        for record in get_latest_runs(session, normalized)
+    ]
+
+    def expectancy(run: BacktestRunSummary) -> float:
+        value = run.metrics.get("expectancy_r")
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    traded = [run for run in runs if run.metrics.get("trades", 0)]
+    best = max(traded, key=expectancy, default=None)
+    return BacktestResponse(symbol=normalized, runs=runs, best=best)
