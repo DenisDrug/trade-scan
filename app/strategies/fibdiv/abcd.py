@@ -133,10 +133,12 @@ class ABCDGrid:
             closed_beyond_level_1 = candle.close < level_1
             edge = candle.low
             wick_beyond_level_1 = edge < level_1
+            new_top = candle.high > self.b
         else:
             closed_beyond_level_1 = candle.close > level_1
             edge = candle.high
             wick_beyond_level_1 = edge > level_1
+            new_top = candle.low < self.b
         # Level 1 breaks only on a closed candle; a forming candle cannot suspend the grid.
         if closed and closed_beyond_level_1:
             self.state = GridState.SUSPENDED
@@ -144,25 +146,27 @@ class ABCDGrid:
             self.suspended_at_index = candle.index
             return None
         # A wick beyond level 1 without a closed break neither suspends the grid nor forms C.
-        if wick_beyond_level_1:
-            return self.c
-        aggressive_touch = aggressive and (
-            candle.low <= self.price_at(0.618)
-            if self.direction == "long"
-            else candle.high >= self.price_at(0.618)
-        )
-        kind: CorrectionType | None = CorrectionType.AGGRESSIVE if aggressive_touch else None
-        if kind is None and closed and correction_type(candles, self.direction):
-            kind = CorrectionType.THREE_CANDLE
-        if kind is None:
-            return self.c
-        price = edge
-        depth = _depth(self.direction, self.a, self.b, price)
-        if depth < 0.236 or (conservative_min_depth is not None and depth < conservative_min_depth):
-            return None
-        candidate = CPoint(candle.index, price, depth, kind)
-        if self.c is None or depth > self.c.depth:
-            self.c = candidate
+        if not wick_beyond_level_1:
+            aggressive_touch = aggressive and (
+                candle.low <= self.price_at(0.618)
+                if self.direction == "long"
+                else candle.high >= self.price_at(0.618)
+            )
+            kind: CorrectionType | None = CorrectionType.AGGRESSIVE if aggressive_touch else None
+            if kind is None and closed and correction_type(candles, self.direction):
+                kind = CorrectionType.THREE_CANDLE
+            if kind is not None:
+                depth = _depth(self.direction, self.a, self.b, edge)
+                below_minimum = depth < 0.236 or (
+                    conservative_min_depth is not None and depth < conservative_min_depth
+                )
+                if not below_minimum and (self.c is None or depth > self.c.depth):
+                    self.c = CPoint(candle.index, edge, depth, kind)
+        # A closed bar that extends the top before any C forms moves B. C is judged against the
+        # old top first, so a bar reaching into the correction zone is not a new top. Once C
+        # exists, a rally past B is part of the trade because targets lie beyond B.
+        if new_top and closed and self.c is None:
+            self.b = candle.high if self.direction == "long" else candle.low
         return self.c
 
     def target(self) -> float | None:

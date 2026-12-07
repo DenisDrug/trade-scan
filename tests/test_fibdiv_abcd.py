@@ -171,6 +171,36 @@ def test_suspended_grid_resumes_only_on_confirmed_htf_breakout_in_direction() ->
     assert grid.state == GridState.ACTIVE and grid.a == 95 and grid.b == 150 and grid.c is None
 
 
+def test_closed_new_extreme_before_c_moves_top_and_c_uses_new_b() -> None:
+    grid = ABCDGrid("long", 100, 200)
+    assert grid.update_c(candle(1, 180, 210, 178, 205), [], aggressive=True) is None
+    assert grid.b == 210 and grid.c is None and grid.state == GridState.ACTIVE
+    point = grid.update_c(candle(2, 170, 172, 140, 150), [], aggressive=True)
+    assert point is not None and point.price == 140
+    assert abs(point.depth - 70 / 110) < 1e-9
+    assert grid.target() is not None and abs(grid.target() - 239.7) < 1e-9
+
+
+def test_rally_past_b_after_c_keeps_top_and_c_for_the_trade() -> None:
+    grid = ABCDGrid("long", 100, 200)
+    grid.update_c(candle(1, 160, 165, 137, 155), [], aggressive=True)
+    c_before = grid.c
+    assert grid.update_c(candle(2, 180, 210, 178, 205), [], aggressive=True) == c_before
+    assert grid.b == 200 and grid.c == c_before and grid.state == GridState.ACTIVE
+
+
+def test_forming_new_extreme_does_not_move_top() -> None:
+    grid = ABCDGrid("long", 100, 200)
+    assert grid.update_c(candle(1, 180, 210, 178, 205), [], aggressive=True, closed=False) is None
+    assert grid.b == 200 and grid.state == GridState.ACTIVE
+
+
+def test_short_new_low_moves_top_for_mirrored_grid() -> None:
+    grid = ABCDGrid("short", 200, 100)
+    assert grid.update_c(candle(1, 110, 112, 90, 95), [], aggressive=True) is None
+    assert grid.b == 90 and grid.c is None and grid.state == GridState.ACTIVE
+
+
 def test_risk_acceptance_and_rejection_for_both_directions() -> None:
     long_zones = TrendZones(None, None, "Buy", True)
     long = ABCDGrid("long", 100, 200)
