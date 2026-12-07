@@ -124,34 +124,40 @@ class ABCDGrid:
         *,
         aggressive: bool = True,
         conservative_min_depth: float | None = None,
+        closed: bool = True,
     ) -> CPoint | None:
         if self.state != GridState.ACTIVE:
             return None
-        edge = candle.low if self.direction == "long" else candle.high
-        broken = edge < self.price_at(1) if self.direction == "long" else edge > self.price_at(1)
-        if broken:
+        level_1 = self.price_at(1)
+        if self.direction == "long":
+            closed_beyond_level_1 = candle.close < level_1
+            edge = candle.low
+            wick_beyond_level_1 = edge < level_1
+        else:
+            closed_beyond_level_1 = candle.close > level_1
+            edge = candle.high
+            wick_beyond_level_1 = edge > level_1
+        # Level 1 breaks only on a closed candle; a forming candle cannot suspend the grid.
+        if closed and closed_beyond_level_1:
             self.state = GridState.SUSPENDED
             self.c = None
             self.suspended_at_index = candle.index
             return None
+        # A wick beyond level 1 without a closed break neither suspends the grid nor forms C.
+        if wick_beyond_level_1:
+            return self.c
         aggressive_touch = aggressive and (
             candle.low <= self.price_at(0.618)
             if self.direction == "long"
             else candle.high >= self.price_at(0.618)
         )
         kind: CorrectionType | None = CorrectionType.AGGRESSIVE if aggressive_touch else None
-        if kind is None and correction_type(candles, self.direction):
+        if kind is None and closed and correction_type(candles, self.direction):
             kind = CorrectionType.THREE_CANDLE
         if kind is None:
             return self.c
         price = edge
         depth = _depth(self.direction, self.a, self.b, price)
-        # Validate raw depth before any mapping/rounding, especially depth > 1.
-        if depth > 1:
-            self.state = GridState.SUSPENDED
-            self.c = None
-            self.suspended_at_index = candle.index
-            return None
         if depth < 0.236 or (conservative_min_depth is not None and depth < conservative_min_depth):
             return None
         candidate = CPoint(candle.index, price, depth, kind)

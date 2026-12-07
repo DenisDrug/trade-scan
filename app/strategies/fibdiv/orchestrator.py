@@ -407,7 +407,9 @@ def analyze(
     # The still-forming working candle can establish only an aggressive 0.618 C.
     # It is never considered by the closed-bar breakout loop above.
     if grid.c is None and open_working:
-        grid.update_c(candle_from_record(open_working[-1], len(work)), work, aggressive=True)
+        grid.update_c(
+            candle_from_record(open_working[-1], len(work)), work, aggressive=True, closed=False
+        )
     if signal_bar is None:
         return no_trade(
             "countertrend_ray_breakout_unavailable",

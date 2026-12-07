@@ -206,8 +206,8 @@ def test_weekly_fallback_long_pipeline_with_exact_ohlcv_aggregation() -> None:
         low, high = values[week_i]
         daily_rows.append(dict(timestamp=ts, open=low, high=high, low=low,
                                close=(low + high) / 2, volume=1))
-    # The final pivots are confirmed causally; shape the daily wick and
-    # breakout data before deriving its containing weekly bar.
+    # Day 63 closes at 0.5, below level 1 (A=4): a closed-candle break of the grid.
+    # The expected grid_invalidated outcome is therefore correct; this fixture is a negative case.
     daily_rows[63].update(open=0.5, high=1, low=0, close=0.5)
     daily_rows[64].update(open=1, high=8, low=0, close=7)
     daily_rows[65].update(open=7, high=9, low=6, close=8)
@@ -273,8 +273,8 @@ def test_weekly_fallback_long_pipeline_with_exact_ohlcv_aggregation() -> None:
         risk_pct=0.01,
         now=datetime(2024, 6, 1, tzinfo=UTC),
     )
-    # The early correction bars predate the daily bias event and cannot trigger.
-    # They still warm the grid, which is invalidated before bias becomes available.
+    # Correction bars before the bias event warm the grid; day 63 closes below level 1
+    # (A=4), breaking the grid before the bias becomes available.
     assert result["reason"] == "grid_invalidated", result
 
 

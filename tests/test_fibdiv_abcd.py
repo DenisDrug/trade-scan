@@ -57,10 +57,36 @@ def test_aggressive_c_confirms_on_intrabar_wick_and_rejects_shallow_depth() -> N
     assert point is not None and point.depth == 0.63
 
 
-def test_depth_over_one_breaks_grid_before_mapping() -> None:
+def test_level_one_wick_without_closed_break_keeps_grid_active() -> None:
     grid = ABCDGrid("long", 100, 200)
-    assert grid.update_c(candle(1, 99, 101, 99, 100), [], aggressive=True) is None
+    assert grid.update_c(candle(1, 105, 106, 95, 104), [], aggressive=True) is None
+    assert grid.state == GridState.ACTIVE and grid.c is None
+    short = ABCDGrid("short", 200, 100)
+    assert short.update_c(candle(1, 195, 205, 194, 196), [], aggressive=True) is None
+    assert short.state == GridState.ACTIVE and short.c is None
+
+
+def test_level_one_closed_break_suspends_grid_before_mapping() -> None:
+    grid = ABCDGrid("long", 100, 200)
+    assert grid.update_c(candle(1, 101, 102, 98, 99), [], aggressive=True) is None
     assert grid.state == GridState.SUSPENDED
+    short = ABCDGrid("short", 200, 100)
+    assert short.update_c(candle(1, 199, 205, 198, 201), [], aggressive=True) is None
+    assert short.state == GridState.SUSPENDED
+
+
+def test_forming_candle_cannot_break_level_one_or_form_three_candle_c() -> None:
+    grid = ABCDGrid("long", 100, 200)
+    assert grid.update_c(candle(1, 101, 102, 98, 99), [], aggressive=True, closed=False) is None
+    assert grid.state == GridState.ACTIVE and grid.c is None
+    bars = [
+        candle(1, 170, 171, 160, 165),
+        candle(2, 165, 166, 150, 155),
+        candle(3, 160, 161, 140, 145),
+    ]
+    assert grid.update_c(bars[-1], bars, aggressive=False, closed=False) is None
+    assert grid.c is None
+    assert grid.update_c(bars[-1], bars, aggressive=False) is not None
 
 
 def test_countertrend_bias_save_signal_and_target_lifecycle() -> None:

@@ -2,23 +2,40 @@
 
 Источник: учебные материалы Pifagor trade (FibDiv). Безиндикаторная стратегия; применима на ТФ не ниже 1H. Торгуем **только в сторону зоны Buy/Sell**, определённой по истинным трендовым (ИТ). Все правила ниже описаны для лонга; шорт зеркален.
 
-## Unmocked validation of `analyze()`
-
-`tests/test_fibdiv_orchestrator.py::test_weekly_fallback_pipeline_confirms_directional_bias_without_patches`
-builds raw weekly and daily OHLCV rows, confirms weekly trend pivots, maps and adjusts the daily
-ray, and verifies a confirmed Buy/ Sell bias before calling public `analyze()` without patches.
-Both directional cases reach the working ABCD grid and return `grid_invalidated`.
-
-The reproducible conflict is the grid's hard level-1 rule: after the selected impulse ends at
-daily index 49 (weekly pivot pair at indices 6 and 7), price must not cross level 1 before C is
-formed. In the long fixture A=4, B=9, so level 1 is 4; the raw candle at daily index 63 has
-low=0. In the short fixture A=21, B=19, so level 1 is 23; daily index 63 has high=35. The
-orchestrator checks this invariant in `ABCDGrid.update_c()` before it can establish C or consider
-the later countertrend trigger. Thus the valid HTF bias and impulse do not yield a trade for these
-fixtures because the working correction has already violated level 1. This fixture is a stage
-conflict report, not evidence that all confirmed biases are incompatible with ABCD grids.
-
 Работа только по закрытым свечам. Исключение: «агрессивная коррекция» (прокол 0.618 тенью, ждать закрытия не нужно).
+
+## 0. Уровень 1: граница сетки (решение)
+
+Уровень 1 — точка A текущей сетки (старт импульса); граница одинакова для лонга и шорта
+(в коде `ABCDGrid.price_at(1)`).
+
+1. **Слом подтверждается закрытием.** Закрытая рабочая свеча, закрывшаяся за уровнем 1
+   (лонг: `close < A`; шорт: `close > A`), переводит сетку в `suspended`. Тень сама по себе этого
+   не делает. Основание: общее правило «работа только по закрытым свечам» и SPEC §8 (сетки строятся
+   только по закрытым свечам). Единственное исключение — прокол 0.618 тенью для агрессивной
+   коррекции, и на уровень 1 оно не распространяется.
+2. **Прокол тенью без закрытия за уровнем 1** не ломает сетку и не может быть точкой C: C не
+   заходит за уровень 1 (глубина больше 1 невалидна). Сохраняется предыдущая C, если она была.
+3. **Формирующаяся свеча** не ломает сетку и не образует трёхсвечную коррекцию. Она может лишь
+   установить агрессивную C на 0.618 по тени (см. §7).
+4. **Последствия слома.** Ордера по сетке отменяются (§11). `analyze()` возвращает `no_trade` с
+   причиной `grid_invalidated`. Возобновление после слома по §11 (пробой HTF-контртренда) есть в
+   `ABCDGrid.resume_after_htf_breakout`, но оркестратор его пока не использует.
+
+Цена решения: слом фиксируется позже, чем при проколе тенью, и сетка может пережить кратковременный
+прокол уровня 1, который с точки зрения риска уже опасен. Это осознанный компромисс в пользу
+правила без look-ahead.
+
+### Фикстуры и открытые вопросы
+
+- `tests/test_fibdiv_orchestrator.py::test_weekly_fallback_long_pipeline_with_exact_ohlcv_aggregation`:
+  день 63 закрывается на 0.5 при A=4. Это подтверждённый слом по закрытию, поэтому ожидаемый
+  результат `grid_invalidated` верен при любом варианте правила. Фикстура — негативный сценарий.
+- Немокированного теста с `grid_invalidated` для шорта нет. Позитивный путь (`analyze()` с
+  активной сеткой и сигналом) покрыт только тестом с моками трендовых модулей.
+- **Открыто (нужен ответ владельца стратегии):** обновление B при новом максимуме внутри
+  коррекции. В фикстуре свечи 56–62 имеют high=10 при B=9, а текущий код оставляет B=9. Спецификация
+  не говорит, должна ли сетка переноситься на новый максимум.
 
 ## 1. Конфигурация
 
@@ -128,7 +145,7 @@ D пересчитывается при обновлении C. Когда D д�
 
 ## 11. Слом сетки
 
-1. Выход коррекции за уровень 1 → сетка сломана, ордера по ней отменяются.
+1. Закрытие коррекции за уровнем 1 → сетка сломана, ордера по ней отменяются (правило и исключения — §0).
 2. Переходим на старший ТФ и ждём возобновления тренда.
 3. Строим контртрендовые линии от максимума к минимуму (внешняя и внутренняя), корректируем по мере развития ситуации.
 4. Сигнал: пробой контртрендовой на старшем ТФ (закрытие свечи за линией).
