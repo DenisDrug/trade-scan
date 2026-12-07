@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="./styles.css">
   <script src="./app.js" defer></script>
 </head>
-<body>
+<body data-view="scan">
   <a class="skip-link" href="#scan-form">Перейти к форме</a>
   <p class="sr-only" id="announcer" aria-live="polite" aria-atomic="true"></p>
 
@@ -24,6 +24,10 @@
       </svg>
       <span>trade scan</span>
     </a>
+    <nav class="view-switch" aria-label="Разделы">
+      <button class="view-tab is-active" type="button" data-view-target="scan" aria-pressed="true">Скан</button>
+      <button class="view-tab" type="button" data-view-target="history" aria-pressed="false">Бэктесты</button>
+    </nav>
     <div class="topbar__meta">
       <span class="clock" id="utc-clock">--:--:-- UTC</span>
       <span class="api" id="api-state" data-state="checking">
@@ -250,6 +254,93 @@
             <span>Не финансовый совет</span>
           </footer>
         </article>
+      </section>
+
+      <section class="history" id="history-view" aria-labelledby="history-title" hidden>
+        <header class="history__head">
+          <p class="eyebrow">Сохранённые прогоны</p>
+          <h2 id="history-title">История<br>бэктестов</h2>
+          <p class="lede">Последний прогон по каждой паре стратегия/таймфрейм. Метрики считаются по закрытым свечам и сохранённым сделкам — не по будущим данным.</p>
+        </header>
+
+        <form class="history-form" id="history-form" novalidate>
+          <div class="field">
+            <label for="history-symbol">Рынок</label>
+            <div class="history-form__row">
+              <input id="history-symbol" name="symbol" type="text" value="" list="history-symbols" autocomplete="off" spellcheck="false" placeholder="BTC/USDT">
+              <button class="run-button history-form__submit" id="history-submit" type="submit">Показать</button>
+            </div>
+            <p class="hint">Поддерживаются форматы BTC/USDT и BTC-USDT. Показываются только сохранённые прогоны; запуск выполняется через CLI.</p>
+          </div>
+          <datalist id="history-symbols"></datalist>
+          <p class="form-error" id="history-error" role="alert" hidden></p>
+        </form>
+
+        <p class="history-status" id="history-status" role="status" hidden></p>
+
+        <article class="best" id="history-best" aria-labelledby="best-title" hidden>
+          <header class="best__head">
+            <p class="eyebrow">Лучший прогон</p>
+            <h3 id="best-title">Лучший по expectancy</h3>
+            <p class="best__market">
+              <span id="best-symbol">—</span>
+              <span class="market__tf" id="best-tf">—</span>
+              <span class="best__strategy" id="best-strategy">—</span>
+            </p>
+          </header>
+          <div class="metrics best__metrics">
+            <div class="metric">
+              <span class="metric__label">Expectancy, R</span>
+              <strong class="metric__value" id="best-expectancy">—</strong>
+            </div>
+            <div class="metric">
+              <span class="metric__label">Winrate</span>
+              <strong class="metric__value" id="best-winrate">—</strong>
+            </div>
+            <div class="metric">
+              <span class="metric__label">Profit factor</span>
+              <strong class="metric__value" id="best-pf">—</strong>
+            </div>
+            <div class="metric">
+              <span class="metric__label">Сделки</span>
+              <strong class="metric__value" id="best-trades">—</strong>
+            </div>
+            <div class="metric">
+              <span class="metric__label">Max drawdown</span>
+              <strong class="metric__value" id="best-drawdown">—</strong>
+            </div>
+            <div class="metric">
+              <span class="metric__label">Net PnL, USDT</span>
+              <strong class="metric__value" id="best-pnl">—</strong>
+            </div>
+          </div>
+        </article>
+
+        <div class="history-table-wrap" id="history-runs" hidden>
+          <table class="history-table">
+            <caption class="sr-only">Сохранённые бэктесты по стратегиям и таймфреймам</caption>
+            <thead>
+              <tr>
+                <th scope="col">Стратегия</th>
+                <th scope="col">ТФ</th>
+                <th scope="col" class="is-num">Сделки</th>
+                <th scope="col" class="is-num">Winrate</th>
+                <th scope="col" class="is-num">PF</th>
+                <th scope="col" class="is-num">Expectancy, R</th>
+                <th scope="col" class="is-num">Net PnL, USDT</th>
+                <th scope="col" class="is-num">Max DD</th>
+                <th scope="col">Сохранён</th>
+              </tr>
+            </thead>
+            <tbody id="history-body"></tbody>
+          </table>
+        </div>
+
+        <div class="history-empty" id="history-empty" hidden>
+          <h3>Прогонов пока нет</h3>
+          <p id="history-empty-copy"></p>
+          <p class="history-empty__hint">Запуск в окружении API: <code>python -m app.backtest.cli --symbol BTC/USDT --timeframe 1h --strategy fibdiv</code> после применения миграции <code>0006_backtest</code>.</p>
+        </div>
       </section>
     </main>
   </div>

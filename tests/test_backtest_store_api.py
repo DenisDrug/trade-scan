@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -5,11 +6,15 @@ from types import SimpleNamespace
 from typing import cast
 from uuid import UUID
 
+import httpx
+import pytest
 from sqlalchemy.orm import Session
 
+import app.backtest.store as store
 import app.main as api
 from app.backtest.engine import BacktestConfig, BacktestResult, SetupRejection, run_backtest
 from app.backtest.store import normalize_symbol, persist_result, run_stored_backtest
+from app.db import get_session
 from app.models import BacktestRun, BacktestTrade
 from app.schemas import BacktestResponse
 
@@ -130,6 +135,35 @@ def test_run_stored_backtest_loads_cached_candles_and_persists() -> None:
     assert run.symbol == "BTC/USDT"
 
 
+def test_run_stored_backtest_loads_higher_timeframes_for_fibdiv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    frames: dict[str, list[dict[str, object]]] = {}
+    sentinel = object()
+
+    def fake_load(
+        _session: object, _symbol: str, timeframe: str, _limit: int = 5000
+    ) -> list[dict[str, object]]:
+        calls.append(timeframe)
+        return [hourly(0, 100, 120, 100, 120), hourly(1, 120, 122, 119, 121)]
+
+    def fake_run(
+        _config: BacktestConfig, candles: dict[str, list[dict[str, object]]]
+    ) -> object:
+        frames.update(candles)
+        return sentinel
+
+    monkeypatch.setattr(store, "load_working_candles", fake_load)
+    monkeypatch.setattr(store, "run_backtest", fake_run)
+    monkeypatch.setattr(store, "persist_result", lambda _session, _result: sentinel)
+
+    config = BacktestConfig(symbol="BTC/USDT", timeframe="1h", strategy="fibdiv")
+    assert store.run_stored_backtest(cast(Session, object()), config) is sentinel
+    assert calls == ["1h", "1D", "1W", "1M"]
+    assert set(frames) == {"1h", "1D", "1W", "1M"}
+
+
 def test_normalize_symbol_accepts_slash_and_dash_forms() -> None:
     assert normalize_symbol("btc/usdt") == "BTC/USDT"
     assert normalize_symbol("btc-usdt") == "BTC/USDT"
@@ -153,6 +187,7 @@ def make_run(
     created_at: datetime,
     net_pnl: float,
     expectancy_r: float = 0.0,
+    trades: int = 1,
 ) -> BacktestRun:
     return BacktestRun(
         id=UUID(f"00000000-0000-0000-0000-{suffix:012d}"),
@@ -160,7 +195,7 @@ def make_run(
         timeframe="1h",
         strategy=strategy,
         params={},
-        metrics={"trades": 1, "net_pnl": net_pnl, "expectancy_r": expectancy_r},
+        metrics={"trades": trades, "net_pnl": net_pnl, "expectancy_r": expectancy_r},
         rejections=[],
         created_at=created_at,
     )
@@ -194,3 +229,31 @@ def test_backtest_api_returns_latest_run_per_strategy_and_timeframe() -> None:
 def test_backtest_api_returns_empty_list_for_unknown_symbol() -> None:
     response = api.backtest("x/y", cast(Session, FakeScalarsSession([])))
     assert response == BacktestResponse(symbol="X/Y", runs=[], best=None)
+
+
+def test_backtest_api_best_ignores_runs_without_trades() -> None:
+    empty = make_run("fibdiv", 10, datetime(2024, 1, 4, tzinfo=UTC), 0, 99.0, trades=0)
+    traded = make_run("fib_reaction", 11, datetime(2024, 1, 5, tzinfo=UTC), 2, 0.5, trades=1)
+    response = api.backtest("btc/usdt", cast(Session, FakeScalarsSession([empty, traded])))
+    assert response.best is not None
+    assert response.best.strategy == "fib_reaction"
+
+
+def test_backtest_route_accepts_a_raw_slash_symbol() -> None:
+    async def run() -> httpx.Response:
+        api.app.dependency_overrides[get_session] = lambda: FakeScalarsSession([])
+        transport = httpx.ASGITransport(app=api.app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                return await client.get("/backtest/BTC/USDT")
+        finally:
+            api.app.dependency_overrides.clear()
+
+    response = asyncio.run(run())
+    assert response.status_code == 200
+    assert response.json() == {
+        "symbol": "BTC/USDT",
+        "runs": [],
+        "best": None,
+        "selection_metric": "expectancy_r",
+    }

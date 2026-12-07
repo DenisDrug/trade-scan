@@ -15,6 +15,20 @@ const runButton = $("run-button");
 const formError = $("form-error");
 const stage = $("stage");
 const announcer = $("announcer");
+const skipLink = document.querySelector(".skip-link");
+const viewTabs = Array.from(document.querySelectorAll("[data-view-target]"));
+const historyView = $("history-view");
+const historyForm = $("history-form");
+const historySymbol = $("history-symbol");
+const historySubmit = $("history-submit");
+const historyError = $("history-error");
+const historyStatus = $("history-status");
+const historyBest = $("history-best");
+const historyRuns = $("history-runs");
+const historyEmpty = $("history-empty");
+const historyEmptyCopy = $("history-empty-copy");
+const historyBody = $("history-body");
+const historySymbols = $("history-symbols");
 
 const states = Array.from(document.querySelectorAll(".state[data-state]"));
 const verdict = $("verdict");
@@ -31,6 +45,13 @@ let elapsedTimer = null;
 let scanStartedAt = 0;
 let currentStatus = "queued";
 let lastScan = null;
+let activeView = "scan";
+let scanStateName = "idle";
+let historyController = null;
+let historyToken = 0;
+let historyLoaded = false;
+let historyLoading = false;
+let historyTouched = false;
 
 const REASONS = {
   rr_below_minimum: {
@@ -164,6 +185,8 @@ const STATUS_LABELS = {
   running: "Считаем закрытые свечи",
 };
 
+const SYMBOL_PATTERN = /^[A-Z0-9]{1,20}\/[A-Z0-9]{1,20}$/;
+
 const NEWS_LABELS = {
   low: "низкий",
   medium: "средний",
@@ -186,10 +209,11 @@ function setText(id, value) {
 }
 
 function showState(name) {
+  scanStateName = name;
   for (const node of states) {
-    node.hidden = node.dataset.state !== name;
+    node.hidden = activeView !== "scan" || node.dataset.state !== name;
   }
-  stage.setAttribute("aria-busy", name === "running" ? "true" : "false");
+  stage.setAttribute("aria-busy", activeView === "scan" && name === "running" ? "true" : "false");
 }
 
 function revealOnMobile(node) {
@@ -289,6 +313,20 @@ function formatTimestamp(value) {
   return `${stamp} UTC`;
 }
 
+function formatHistoryTimestamp(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const stamp = new Intl.DateTimeFormat("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "UTC",
+  }).format(date);
+  return `${stamp} UTC`;
+}
+
 function formatTrendTimeframe(value) {
   const raw = String(value || "").toUpperCase();
   if (raw === "1M") return "1M (месяц)";
@@ -301,6 +339,247 @@ function formatZone(value) {
   if (zone === "buy") return "Buy (покупка)";
   if (zone === "sell") return "Sell (продажа)";
   return "не определена";
+}
+
+function normalizeSymbol(value) {
+  const raw = String(value || "").trim().toUpperCase().replaceAll(" ", "");
+  if (!raw) return "";
+  return raw.includes("/") ? raw : raw.replaceAll("-", "/");
+}
+
+function strategyLabel(value) {
+  if (value === "fibdiv") return "FibDiv";
+  if (value === "fib_reaction") return "FibReaction";
+  return value ? String(value) : "—";
+}
+
+function formatDecimal(value, digits = 2) {
+  const number = numberOrNull(value);
+  return number === null ? "—" : number.toFixed(digits);
+}
+
+function formatSignedDecimal(value, digits = 2) {
+  const number = numberOrNull(value);
+  if (number === null) return "—";
+  const sign = number > 0 ? "+" : number < 0 ? "−" : "";
+  return `${sign}${Math.abs(number).toFixed(digits)}`;
+}
+
+function formatSignedAmount(value) {
+  const number = numberOrNull(value);
+  if (number === null) return "—";
+  const sign = number > 0 ? "+" : number < 0 ? "−" : "";
+  return `${sign}${formatAmount(Math.abs(number))}`;
+}
+
+function formatRatioPercent(value, digits = 1) {
+  const number = numberOrNull(value);
+  return number === null ? "—" : `${(number * 100).toFixed(digits)}%`;
+}
+
+function formatInteger(value) {
+  const number = numberOrNull(value);
+  return number === null ? "—" : Math.trunc(number).toLocaleString("en-US");
+}
+
+function formatDrawdown(metrics) {
+  const amount = numberOrNull(metrics.max_drawdown);
+  const percent = numberOrNull(metrics.max_drawdown_pct);
+  if (amount === null) return "—";
+  return percent === null
+    ? formatAmount(amount)
+    : `${formatAmount(amount)} (${(percent * 100).toFixed(1)}%)`;
+}
+
+function applyValueTone(node, value) {
+  const number = numberOrNull(value);
+  node.classList.toggle("value-pos", number !== null && number > 0);
+  node.classList.toggle("value-neg", number !== null && number < 0);
+}
+
+function syncHistorySymbols() {
+  const known = new Set(Array.from(historySymbols.options, (option) => option.value));
+  for (const option of symbolSelect.options) {
+    if (!option.value || known.has(option.value)) continue;
+    const item = document.createElement("option");
+    item.value = option.value;
+    historySymbols.append(item);
+    known.add(option.value);
+  }
+}
+
+function setView(name, announceChange = true) {
+  const next = name === "history" ? "history" : "scan";
+  activeView = next;
+  document.body.dataset.view = next;
+
+  for (const tab of viewTabs) {
+    const active = tab.dataset.viewTarget === next;
+    tab.classList.toggle("is-active", active);
+    tab.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  historyView.hidden = next !== "history";
+  if (skipLink) {
+    skipLink.href = next === "history" ? "#history-form" : "#scan-form";
+    skipLink.textContent = next === "history" ? "Перейти к форме истории" : "Перейти к форме";
+  }
+  if (next === "history") {
+    for (const node of states) node.hidden = true;
+    stage.setAttribute("aria-busy", "false");
+    if (!historyLoaded && !historyTouched) {
+      historySymbol.value = normalizeSymbol(symbolSelect.value || "BTC/USDT");
+    }
+    if (!historyLoaded && !historyLoading) void loadHistory();
+    revealOnMobile(historyView);
+  } else {
+    showState(scanStateName);
+  }
+  if (announceChange) {
+    announce(next === "history" ? "Открыта история бэктестов" : "Открыт скан");
+  }
+}
+
+function appendRunCell(row, text, className = "", tone) {
+  const cell = document.createElement("td");
+  if (className) cell.className = className;
+  cell.textContent = text;
+  if (tone !== undefined) applyValueTone(cell, tone);
+  row.append(cell);
+  return cell;
+}
+
+function buildRunRow(run, isBest) {
+  const metrics = run.metrics && typeof run.metrics === "object" ? run.metrics : {};
+  const row = document.createElement("tr");
+  if (isBest) row.classList.add("is-best");
+
+  const strategy = document.createElement("td");
+  strategy.textContent = strategyLabel(run.strategy);
+  if (isBest) {
+    const mark = document.createElement("span");
+    mark.className = "best-mark";
+    mark.textContent = "best";
+    strategy.append(mark);
+  }
+  row.append(strategy);
+
+  appendRunCell(row, run.timeframe || "—");
+  appendRunCell(row, formatInteger(metrics.trades), "is-num");
+  appendRunCell(row, formatRatioPercent(metrics.winrate), "is-num");
+  appendRunCell(row, formatDecimal(metrics.profit_factor), "is-num");
+  appendRunCell(row, formatSignedDecimal(metrics.expectancy_r), "is-num", metrics.expectancy_r);
+  appendRunCell(row, formatSignedAmount(metrics.net_pnl), "is-num", metrics.net_pnl);
+  appendRunCell(row, formatDrawdown(metrics), "is-num");
+  appendRunCell(row, formatHistoryTimestamp(run.created_at) || "—");
+  return row;
+}
+
+function renderBest(run, symbol) {
+  const metrics = run.metrics && typeof run.metrics === "object" ? run.metrics : {};
+  setText("best-symbol", symbol);
+  setText("best-tf", run.timeframe || "—");
+  setText("best-strategy", strategyLabel(run.strategy));
+
+  setText("best-expectancy", formatSignedDecimal(metrics.expectancy_r));
+  applyValueTone($("best-expectancy"), metrics.expectancy_r);
+  setText("best-winrate", formatRatioPercent(metrics.winrate));
+  setText("best-pf", formatDecimal(metrics.profit_factor));
+  setText("best-trades", formatInteger(metrics.trades));
+  setText("best-drawdown", formatDrawdown(metrics));
+  setText("best-pnl", formatSignedAmount(metrics.net_pnl));
+  applyValueTone($("best-pnl"), metrics.net_pnl);
+}
+
+function renderHistory(payload, requestedSymbol) {
+  const symbol = typeof payload.symbol === "string" && payload.symbol ? payload.symbol : requestedSymbol;
+  const runs = Array.isArray(payload.runs) ? payload.runs.slice() : [];
+  const best = payload.best && typeof payload.best === "object" ? payload.best : null;
+  runs.sort((left, right) => {
+    const leftTime = new Date(left.created_at).getTime() || 0;
+    const rightTime = new Date(right.created_at).getTime() || 0;
+    return rightTime - leftTime;
+  });
+
+  historyError.hidden = true;
+  historyStatus.hidden = false;
+  historyStatus.textContent = runs.length === 0
+    ? `Для ${symbol} сохранённых прогонов нет.`
+    : `Сохранённых прогонов: ${runs.length}. Лучший выбран по expectancy_r.`;
+
+  historyBody.replaceChildren();
+  for (const run of runs) {
+    historyBody.append(buildRunRow(run, best !== null && run.id === best.id));
+  }
+  historyRuns.hidden = runs.length === 0;
+  historyEmpty.hidden = runs.length !== 0;
+  if (runs.length === 0) {
+    historyEmptyCopy.textContent = `Для ${symbol} в базе нет ни одного бэктеста.`;
+  }
+
+  if (best !== null) {
+    renderBest(best, symbol);
+    historyBest.hidden = false;
+  } else {
+    historyBest.hidden = true;
+  }
+  if (runs.length > 0 && best === null) {
+    historyStatus.textContent = `Сохранённых прогонов: ${runs.length}. Ни в одном нет сделок, поэтому лучший прогон не выбран.`;
+  }
+}
+
+async function loadHistory(event) {
+  if (event) event.preventDefault();
+  const symbol = normalizeSymbol(historySymbol.value || symbolSelect.value);
+  historyError.hidden = true;
+  if (!symbol || !SYMBOL_PATTERN.test(symbol)) {
+    historyError.textContent = "Укажите рынок в формате BTC/USDT.";
+    historyError.hidden = false;
+    historySymbol.focus();
+    return;
+  }
+
+  historySymbol.value = symbol;
+  historyTouched = true;
+  historyToken += 1;
+  const token = historyToken;
+  if (historyController) historyController.abort();
+  historyController = new AbortController();
+  historyLoading = true;
+  historySubmit.disabled = true;
+  historyStatus.textContent = `Загружаем прогоны ${symbol}…`;
+  historyStatus.hidden = false;
+  historyBest.hidden = true;
+  historyRuns.hidden = true;
+  historyEmpty.hidden = true;
+
+  try {
+    const response = await fetch(`${API_BASE}/backtest/${symbol}`, {
+      cache: "no-store",
+      signal: historyController.signal,
+    });
+    if (!response.ok) throw new Error(await readApiError(response));
+    const payload = await response.json();
+    if (token !== historyToken) return;
+    if (!payload || !Array.isArray(payload.runs)) {
+      throw new Error("API вернул неожиданный ответ.");
+    }
+    renderHistory(payload, symbol);
+    historyLoaded = true;
+  } catch (error) {
+    if (error.name === "AbortError" || token !== historyToken) return;
+    historyStatus.hidden = true;
+    historyBest.hidden = true;
+    historyRuns.hidden = true;
+    historyEmpty.hidden = true;
+    historyError.textContent = `Не удалось загрузить историю: ${error.message || "неизвестная ошибка"}`;
+    historyError.hidden = false;
+  } finally {
+    if (token === historyToken) {
+      historySubmit.disabled = false;
+      historyLoading = false;
+    }
+  }
 }
 
 function reasonInfo(code) {
@@ -646,7 +925,7 @@ function finishScan() {
   stopElapsedTimer();
   setBusy(false);
   showState("result");
-  revealOnMobile(verdict);
+  if (activeView === "scan") revealOnMobile(verdict);
 }
 
 function beginScan(symbol, timeframe) {
@@ -797,6 +1076,7 @@ async function loadSymbols() {
       known.add(symbol);
     }
     symbolSelect.value = current;
+    syncHistorySymbols();
   } catch {
     // The curated list remains usable when the API is offline.
   }
@@ -816,6 +1096,16 @@ function updateClock() {
 
 form.addEventListener("submit", submitScan);
 $("cancel-scan").addEventListener("click", cancelScan);
+for (const tab of viewTabs) {
+  tab.addEventListener("click", () => setView(tab.dataset.viewTarget));
+}
+historyForm.addEventListener("submit", loadHistory);
+historySymbol.addEventListener("input", () => {
+  historyTouched = true;
+});
+
+syncHistorySymbols();
+setView(window.location.hash === "#history" ? "history" : "scan", false);
 
 updateClock();
 window.setInterval(updateClock, 1000);

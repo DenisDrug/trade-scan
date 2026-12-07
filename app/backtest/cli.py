@@ -24,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--risk-pct", type=float, default=0.01)
     parser.add_argument("--warmup-bars", type=int, default=2)
     parser.add_argument("--in-sample-ratio", type=float, default=0.7)
+    parser.add_argument("--walk-forward-folds", type=int, default=3)
     parser.add_argument("--candle-limit", type=int, default=5000)
     parser.add_argument("--save", action="store_true", help="FibDiv Save mode")
     parser.add_argument("--shorts", action="store_true", help="enable fib_reaction shorts")
@@ -42,6 +43,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         shorts_enabled=args.shorts,
         warmup_bars=args.warmup_bars,
         in_sample_ratio=args.in_sample_ratio,
+        walk_forward_folds=args.walk_forward_folds,
     )
     with SessionLocal() as session:
         run = run_stored_backtest(session, config, candle_limit=args.candle_limit)

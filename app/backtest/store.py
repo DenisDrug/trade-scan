@@ -9,7 +9,12 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.backtest.engine import BacktestConfig, BacktestResult, run_backtest
+from app.backtest.engine import (
+    HIGHER_TIMEFRAMES,
+    BacktestConfig,
+    BacktestResult,
+    run_backtest,
+)
 from app.backtest.simulation import SimulatedTrade
 from app.models import BacktestRun, BacktestTrade, Candle, Symbol
 
@@ -119,11 +124,24 @@ def load_working_candles(
 def run_stored_backtest(
     session: Session, config: BacktestConfig, candle_limit: int = 5000
 ) -> BacktestRun:
-    """Run the engine over cached working-timeframe candles and persist the result."""
+    """Run the engine over cached candles and persist the result.
+
+    FibDiv also loads stored 1D/1W/1M frames, so a short working window is not
+    resampled into too few higher-timeframe bars. Missing frames fall back to the
+    engine's resampling.
+    """
     rows = load_working_candles(session, config.symbol, config.timeframe, candle_limit)
     if len(rows) < 2:
         raise ValueError("insufficient_candles")
-    result = run_backtest(config, {config.timeframe: rows})
+    frames: dict[str, list[dict[str, Any]]] = {config.timeframe: rows}
+    if config.strategy == "fibdiv":
+        for timeframe in HIGHER_TIMEFRAMES:
+            higher = load_working_candles(
+                session, config.symbol, timeframe, candle_limit
+            )
+            if higher:
+                frames[timeframe] = higher
+    result = run_backtest(config, frames)
     return persist_result(session, result)
 
 

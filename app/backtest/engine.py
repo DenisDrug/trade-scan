@@ -11,6 +11,7 @@ from typing import Any, Literal
 from app.backtest.data import bar_close, can_resample, is_month, resample
 from app.backtest.metrics import summarize
 from app.backtest.simulation import SimulatedTrade, TradeSignal, simulate_trade
+from app.backtest.walk_forward import walk_forward_metrics
 from app.config import settings
 from app.patterns.confirmations import detect_confirmations
 from app.strategies.fib_reaction import analyze as analyze_fib_reaction
@@ -41,6 +42,7 @@ class BacktestConfig:
     shorts_enabled: bool = False
     warmup_bars: int = 2
     in_sample_ratio: float = 0.7
+    walk_forward_folds: int = 3
     min_rr: float = settings.default_min_rr
     fee_rate: float = settings.default_fee_rate
     slippage_rate: float = settings.default_slippage_rate
@@ -56,6 +58,8 @@ class BacktestConfig:
             raise ValueError("warmup_bars must not be negative")
         if not 0 < self.in_sample_ratio < 1:
             raise ValueError("in_sample_ratio must be in (0, 1)")
+        if not 0 <= self.walk_forward_folds <= 20:
+            raise ValueError("walk_forward_folds must be in [0, 20]")
         if self.fee_rate < 0 or self.slippage_rate < 0:
             raise ValueError("costs must not be negative")
         if self.save and self.strategy != "fibdiv":
@@ -314,6 +318,7 @@ def run_backtest(
         empty["evaluated_bars"] = 0
         empty["split_index"] = 0
         empty["split_time"] = None
+        empty["walk_forward"] = []
         return BacktestResult(
             config=config,
             trades=[],
@@ -392,6 +397,15 @@ def run_backtest(
         sorted(Counter(rejection.reason for rejection in rejections).items())
     )
     metrics["no_trade_reasons"] = dict(sorted(reason_counts.items()))
+    metrics["walk_forward"] = walk_forward_metrics(
+        trades,
+        deposit=config.deposit,
+        bars=work,
+        timeframe=config.timeframe,
+        start_index=config.warmup_bars,
+        split_index=split_index,
+        folds=config.walk_forward_folds,
+    )
     return BacktestResult(
         config=config,
         trades=trades,

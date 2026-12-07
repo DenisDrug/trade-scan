@@ -18,9 +18,9 @@ For a server trial, both web and API host ports are bound to loopback. The serve
 
 ## Web UI
 
-`web/` is a dependency-free page served by the Compose `web` service on port 8080. It lets the user choose a symbol and FibDiv timeframe (1h–1w), submit an analysis with a deposit, watch `queued`/`running`, and read either the accepted trade (entry, stop, targets, R:R, position size) or the exact `no_trade` reason. The page polls `GET /analyze/{id}` and never sends orders.
+`web/` is a dependency-free page served by the Compose `web` service on port 8080. It lets the user choose a symbol and FibDiv timeframe (1h–1w), submit an analysis with a deposit, watch `queued`/`running`, and read either the accepted trade (entry, stop, targets, R:R, position size) or the exact `no_trade` reason. The page polls `GET /analyze/{id}` and never sends orders. A topbar switch opens the backtest history view, which reads `GET /backtest/{symbol}` and shows the latest run per strategy/timeframe plus the best run by `expectancy_r`; it never starts a backtest.
 
-Nginx serves static files and proxies only `/health`, `/symbols`, `/analyze`, and `/analyze/{id}` to the API service. Hosted pages use relative root paths, so the browser makes same-origin requests. Opening the file directly is not supported for normal use; use the web service at `http://localhost:8080`.
+Nginx serves static files and proxies only `/health`, `/symbols`, `/analyze`, `/analyze/{id}`, and `/backtest/{symbol}` to the API service. Hosted pages use relative root paths, so the browser makes same-origin requests. Opening the file directly is not supported for normal use; use the web service at `http://localhost:8080`.
 
 The Save option is stored by migration `0002_analysis_save` (upgrade from `0001_stage1_mvp`). Run migrations through the project's normal migration process when deploying; migration files are not applied automatically by the application.
 
@@ -46,9 +46,10 @@ Each run stores:
 - winrate, profit factor, expectancy in R, net PnL and R, average win/loss R, max drawdown (amount and percent), and max losing streak;
 - a UTC session split (`asia` 00–08, `london` 08–16, `new_york` 16–24);
 - in-sample and out-of-sample metric blocks split by entry bar at `in_sample_ratio` (0.7 by default);
+- an anchored multi-fold walk-forward block (`walk_forward_folds`, 3 by default): every fold reports metrics for all trades entered before its test block and for a non-overlapping out-of-sample block; set the value to 0 to disable it;
 - counts of every `no_trade` reason and every Risk Engine rejection with time, reason, and R:R.
 
-`run_stored_backtest(session, config, candle_limit=5000)` loads cached working-timeframe candles, runs the engine, and writes one `backtest_runs` row plus its `backtest_trades`. Rejections are stored as JSONB on the run, because a rejected setup is not a trade. The schema is migration `0006_backtest` after `0005_news_sentiment`; like the earlier migrations it is created but not applied by the agent. `GET /backtest/{symbol}` returns the newest run per strategy and timeframe, plus `best`: the run with the highest `expectancy_r` among runs that contain at least one trade.
+`run_stored_backtest(session, config, candle_limit=5000)` loads cached working-timeframe candles. For FibDiv it also loads any stored 1D, 1W, and 1M frames, so a short working window is not resampled into too few higher-timeframe bars; missing frames still fall back to resampling. It then runs the engine and writes one `backtest_runs` row plus its `backtest_trades`. Rejections are stored as JSONB on the run, because a rejected setup is not a trade. The schema is migration `0006_backtest` after `0005_news_sentiment`; apply it with `alembic upgrade head` before running stored backtests. `GET /backtest/{symbol}` returns the newest run per strategy and timeframe, plus `best`: the run with the highest `expectancy_r` among runs that contain at least one trade.
 
 Example:
 
@@ -62,9 +63,9 @@ result = run_backtest(
 print(result.metrics["winrate"], result.metrics["expectancy_r"])
 ```
 
-For stored candles, run `.venv/bin/python -m app.backtest.cli --symbol BTC/USDT --timeframe 1h --strategy fib_reaction --candle-limit 5000`. The command reads the database, writes the run, and prints its metrics; it makes no exchange requests.
+For stored candles, run the CLI with the API's database configuration. In Compose: `docker compose exec api python -m app.backtest.cli --symbol BTC/USDT --timeframe 1h --strategy fib_reaction --candle-limit 5000 --walk-forward-folds 3`. From a host virtualenv use `.venv/bin/python -m app.backtest.cli ...` when its `DATABASE_URL` reaches the same database. The command reads the database, writes the run, and prints its metrics; it makes no exchange requests.
 
-Limitations: the split is a single in-sample/out-of-sample pass, not parameter optimization across walk-forward folds; fills use the next open rather than a limit order at the signal price; breakeven is activated on the bar after TP1; and there is no backtest web screen or scheduled job. Tests use synthetic bars and never read the database.
+Limitations: the walk-forward report measures stability across sequential out-of-sample folds but does not optimize strategy parameters; fills use the next open rather than a limit order at the signal price; breakeven is activated on the bar after TP1; and there is no scheduled backtest job. Tests use synthetic bars and never read the database.
 
 The worker fetches public OHLCV through ccxt, trying Binance, Bybit, then OKX. Stored candles are unique by symbol, timeframe, and timestamp; requests ask providers for data after the latest cached candle and upsert only new data. Exchange limits and transient retries are configurable. No exchange credentials are supported or needed.
 
@@ -76,7 +77,7 @@ Create the local environment with Python 3.12 and the declared dev dependencies:
 
 All runtime settings are environment variables documented in `.env.example`. Compose's local PostgreSQL credentials are development defaults only; replace them for non-local use. `WEB_ORIGINS` controls which browser origins may call the API. No secrets or API keys are included.
 
-The initial stage 7 web UI covers the scan-and-read flow; charts, history, and backtest screens remain out of scope.
+The initial stage 7 web UI covers the scan-and-read flow and the backtest history screen; charts remain out of scope.
 
 ## Confluence core (stage 5 start)
 
