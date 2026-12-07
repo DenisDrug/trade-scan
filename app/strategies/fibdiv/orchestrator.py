@@ -230,6 +230,84 @@ def _closed_countertrend_cross(ray: Ray, previous: Candle, current: Candle, dire
     )
 
 
+_HIGHER_TIMEFRAME = {"1H": "1D", "2H": "1D", "4H": "1D", "6H": "1D", "12H": "1D", "1D": "1W"}
+
+
+def _resume_after_break(
+    *,
+    direction: Literal["long", "short"],
+    timeframe: str,
+    break_index: int,
+    work_rows: Sequence[Mapping[str, Any]],
+    htf_rows: Sequence[Mapping[str, Any]],
+) -> tuple[ABCDGrid, int, datetime] | None:
+    """Rebuild the grid after a level-1 break, once a higher-timeframe countertrend breaks.
+
+    Returns the new grid, the working index where its warm-up starts, and the close time of the
+    higher-timeframe breakout, after which a trigger may fire.
+    """
+    htf = _HIGHER_TIMEFRAME.get(timeframe)
+    if htf is None or not htf_rows:
+        return None
+    htf_times = [row["timestamp"] for row in htf_rows]
+    containing = bisect_right(htf_times, work_rows[break_index]["timestamp"]) - 1
+    if containing < 0:
+        return None
+    htf_bars = _models(htf_rows)
+    replay = TrendAutomaton()
+    previous: Candle | None = None
+    ray: Ray | None = None
+    trigger: int | None = None
+    for j, bar in enumerate(htf_bars):
+        replay.update(bar)
+        if previous is not None and j > containing:
+            candidate = _countertrend_ray(replay.extrema, direction, j)
+            if (
+                candidate is not None
+                and candidate.b.index >= containing
+                and j > candidate.b.index
+                and _closed_countertrend_cross(candidate, previous, bar, direction)
+            ):
+                ray, trigger = candidate, j
+                break
+        previous = bar
+    if ray is None or trigger is None:
+        return None
+    correction = range(ray.a.index + 1, trigger)
+    if not correction:
+        return None
+    # Long: the deepest correction low becomes A. Short: the highest correction high does.
+    if direction == "long":
+        deepest = max(correction, key=lambda k: -htf_bars[k].low)
+        a_price = htf_bars[deepest].low
+    else:
+        deepest = max(correction, key=lambda k: htf_bars[k].high)
+        a_price = htf_bars[deepest].high
+    resume_at = _close_time(htf_rows[trigger]["timestamp"], htf)
+    work_times = [row["timestamp"] for row in work_rows]
+    best: int | None = None
+    for k in range(bisect_left(work_times, htf_rows[deepest]["timestamp"]), len(work_rows)):
+        if _close_time(work_rows[k]["timestamp"], timeframe) > resume_at:
+            break
+        if best is None or _impulse_key(work_rows[k], direction) > _impulse_key(
+            work_rows[best], direction
+        ):
+            best = k
+    if best is None:
+        return None
+    b_price = float(work_rows[best]["high" if direction == "long" else "low"])
+    try:
+        grid = ABCDGrid(direction, a_price, b_price)
+    except ValueError:
+        return None
+    return grid, best + 1, resume_at
+
+
+def _impulse_key(row: Mapping[str, Any], direction: str) -> float:
+    """Larger key means a more extreme impulse top: highest high for long, lowest low for short."""
+    return float(row["high"]) if direction == "long" else -float(row["low"])
+
+
 def analyze(
     *,
     symbol: str,
@@ -375,35 +453,51 @@ def analyze(
         grid = ABCDGrid(direction, a_price, b_price)
     except ValueError:
         return no_trade("impulse_invalid", timeframe=timeframe)
-    correction_state = TrendAutomaton()
+    gate_at = bias_available_at
+    cycle_start = first_corr_i
     signal_bar: Candle | None = None
-    for i in range(first_corr_i, len(work)):
-        bar = work[i]
-        correction_state.update(bar)
-        grid.update_c(bar, work[: i + 1], aggressive=True)
-        if grid.state.value != "active":
-            return no_trade("grid_invalidated", timeframe=timeframe)
-        if grid.c is None:
-            continue
-        grid.on_target(bar.high if direction == "long" else bar.low)
-        if grid.state.value == "complete":
-            return no_trade("grid_complete", timeframe=timeframe)
-        # Pre-bias closed bars warm correction and grid state, but cannot trigger.
-        if bias_available_at is not None and (
-            _close_time(work_rows[i]["timestamp"], timeframe) < bias_available_at
-        ):
-            continue
-        # Long corrections form descending high/high resistance; short corrections
-        # form ascending low/low support. C is tracked separately from pivot anchors.
-        countertrend_ray = _countertrend_ray(correction_state.extrema, direction, i)
-        if countertrend_ray is None:
-            continue
-        if i <= countertrend_ray.b.index:
-            continue
-        previous = work[i - 1]
-        if _closed_countertrend_cross(countertrend_ray, previous, bar, direction):
-            signal_bar = bar
+    while True:
+        correction_state = TrendAutomaton()
+        broke_at: int | None = None
+        for i in range(cycle_start, len(work)):
+            bar = work[i]
+            correction_state.update(bar)
+            grid.update_c(bar, work[: i + 1], aggressive=True)
+            if grid.state.value != "active":
+                broke_at = i
+                break
+            if grid.c is None:
+                continue
+            grid.on_target(bar.high if direction == "long" else bar.low)
+            if grid.state.value == "complete":
+                return no_trade("grid_complete", timeframe=timeframe)
+            # Bars closing before the bias or a higher-timeframe resumption cannot trigger.
+            if gate_at is not None and _close_time(work_rows[i]["timestamp"], timeframe) < gate_at:
+                continue
+            # Long corrections form descending high/high resistance; short corrections
+            # form ascending low/low support. C is tracked separately from pivot anchors.
+            countertrend_ray = _countertrend_ray(correction_state.extrema, direction, i)
+            if countertrend_ray is None:
+                continue
+            if i <= countertrend_ray.b.index:
+                continue
+            previous = work[i - 1]
+            if _closed_countertrend_cross(countertrend_ray, previous, bar, direction):
+                signal_bar = bar
+                break
+        if signal_bar is not None or broke_at is None:
             break
+        resumed = _resume_after_break(
+            direction=direction,
+            timeframe=tf,
+            break_index=broke_at,
+            work_rows=work_rows,
+            htf_rows=selected.get(_HIGHER_TIMEFRAME.get(tf, ""), ()),
+        )
+        if resumed is None:
+            return no_trade("grid_invalidated", timeframe=timeframe)
+        grid, cycle_start, resume_at = resumed
+        gate_at = resume_at if bias_available_at is None else max(resume_at, bias_available_at)
     # The still-forming working candle can establish only an aggressive 0.618 C.
     # It is never considered by the closed-bar breakout loop above.
     if grid.c is None and open_working:
