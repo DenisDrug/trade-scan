@@ -295,32 +295,14 @@ def test_stage_three_candidate_geometry_is_valid_and_has_rr_above_three() -> Non
     assert rr >= 3
 
 
-def test_hourly_weekly_candidate_captures_first_unavailable_ray_gate() -> None:
-    """Keep the requested 1H candidate deterministic and record its first gate."""
-    # Validate the requested weekly shape through the real automaton before
-    # constructing any OHLCV. Week 8 confirms the impulse formed at weeks 6/7.
-    weekly_shape = [
-        (5, 20), (15, 27), (16, 28), (17, 36), (16, 29),
-        (15, 27), (14, 26), (16, 30), (18, 31), (19, 32), (19, 32),
-    ]
-    weekly_machine = orchestrator.TrendAutomaton()
-    weekly_bars = [
-        Candle(i, low, high, low, high) for i, (low, high) in enumerate(weekly_shape)
-    ]
-    weekly_updates = [weekly_machine.update(bar) for bar in weekly_bars]
-    assert weekly_updates[2].extrema[0].index == 0
-    assert weekly_updates[6].state == TrendState.DOWN
-    assert weekly_machine.direction == Direction.UP
-    impulse = _confirmed_impulse_pair(weekly_updates[8].extrema, Direction.UP, 8)
-    assert impulse is not None
-    assert [(point.index, point.price) for point in impulse] == [(6, 14), (7, 30)]
-    assert [(point.index, point.confirmation_index) for point in impulse] == [(6, 8), (7, 8)]
-    weekly_rays = build_rays(weekly_bars, weekly_machine.extrema, Direction.UP, 9)
-    assert weekly_rays
-    assert (weekly_rays[0].a.index, weekly_rays[0].a.price) == (0, 5)
-    assert (weekly_rays[0].b.index, weekly_rays[0].b.price) == (6, 14)
-    assert weekly_rays[0].value_at(9) == 18.5
+_HOURLY_WEEKLY_SHAPE = [
+    (5, 20), (15, 27), (16, 28), (17, 36), (16, 29),
+    (15, 27), (14, 26), (16, 30), (18, 31), (19, 32), (19, 32),
+]
 
+
+def _hourly_candidate_rows() -> tuple[list[dict[str, object]], list[dict[str, object]], datetime]:
+    weekly_shape = _HOURLY_WEEKLY_SHAPE
     desired_daily: list[dict[str, object]] = []
     start = datetime(2024, 1, 1, tzinfo=UTC)
     for day in range(len(weekly_shape) * 7):
@@ -443,6 +425,34 @@ def test_hourly_weekly_candidate_captures_first_unavailable_ray_gate() -> None:
         level = 5 + 9 * day / 42 + 0.2
         for hour in range(day * 24, (day + 1) * 24):
             hourly_rows[hour].update(open=level, high=level, low=level, close=level)
+    return hourly_rows, desired_daily, start
+
+
+def test_hourly_weekly_candidate_captures_first_unavailable_ray_gate() -> None:
+    """Keep the requested 1H candidate deterministic and record its first gate."""
+    # Validate the requested weekly shape through the real automaton before
+    # constructing any OHLCV. Week 8 confirms the impulse formed at weeks 6/7.
+    weekly_shape = _HOURLY_WEEKLY_SHAPE
+    weekly_machine = orchestrator.TrendAutomaton()
+    weekly_bars = [
+        Candle(i, low, high, low, high) for i, (low, high) in enumerate(weekly_shape)
+    ]
+    weekly_updates = [weekly_machine.update(bar) for bar in weekly_bars]
+    assert weekly_updates[2].extrema[0].index == 0
+    assert weekly_updates[6].state == TrendState.DOWN
+    assert weekly_machine.direction == Direction.UP
+    impulse = _confirmed_impulse_pair(weekly_updates[8].extrema, Direction.UP, 8)
+    assert impulse is not None
+    assert [(point.index, point.price) for point in impulse] == [(6, 14), (7, 30)]
+    assert [(point.index, point.confirmation_index) for point in impulse] == [(6, 8), (7, 8)]
+    weekly_rays = build_rays(weekly_bars, weekly_machine.extrema, Direction.UP, 9)
+    assert weekly_rays
+    assert (weekly_rays[0].a.index, weekly_rays[0].a.price) == (0, 5)
+    assert (weekly_rays[0].b.index, weekly_rays[0].b.price) == (6, 14)
+    assert weekly_rays[0].value_at(9) == 18.5
+
+    hourly_rows, desired_daily, start = _hourly_candidate_rows()
+    post_bias_start = 64 * 24
     daily_rows = aggregate_hourly(hourly_rows)
     assert len(daily_rows) == len(desired_daily)
     for day, daily_bar in enumerate(daily_rows):
@@ -633,6 +643,57 @@ def test_hourly_weekly_candidate_captures_first_unavailable_ray_gate() -> None:
         "fee_rate": 0.001,
         "slippage_rate": 0.0005,
     }
+
+
+def _mirror_hourly_rows(rows: list[dict[str, object]], pivot: float) -> list[dict[str, object]]:
+    """Reflect OHLC around a pivot price; highs and lows swap, so a long path becomes a short."""
+    return [
+        {
+            "timestamp": row["timestamp"],
+            "open": pivot - float(row["open"]),
+            "high": pivot - float(row["low"]),
+            "low": pivot - float(row["high"]),
+            "close": pivot - float(row["close"]),
+            "volume": row["volume"],
+        }
+        for row in rows
+    ]
+
+
+def _hourly_candles(hourly: list[dict[str, object]]) -> dict[str, list[dict[str, object]]]:
+    daily = aggregate_hourly(hourly)
+    return {"1H": hourly, "1D": daily, "1W": aggregate_weekly(daily)}
+
+
+def test_public_analyze_accepts_mirrored_hourly_candidate_as_short() -> None:
+    """Unmocked short path: the mirrored 1H candidate yields the reflected long trade."""
+    hourly, _, start = _hourly_candidate_rows()
+    now = start + timedelta(days=len(hourly) // 24 + 1)
+    pivot = 40.0
+    long_result = analyze(
+        symbol="BTC/USDT", timeframe="1H", candles=_hourly_candles(hourly),
+        deposit=1000, risk_pct=0.01, now=now,
+    )
+    short_result = analyze(
+        symbol="BTC/USDT", timeframe="1H",
+        candles=_hourly_candles(_mirror_hourly_rows(hourly, pivot)),
+        deposit=1000, risk_pct=0.01, now=now,
+    )
+    assert long_result["status"] == "trade" and long_result["trade"]["direction"] == "long"
+    assert short_result["status"] == "trade" and short_result["trade"]["direction"] == "short"
+    long_trade, short_trade = long_result["trade"], short_result["trade"]
+    assert long_trade["entry"] == 19.0 and long_trade["sl"] == 14.0
+    assert long_trade["tp"] == [34.32]
+    assert abs(short_trade["entry"] - (pivot - long_trade["entry"])) < 1e-9
+    assert abs(short_trade["sl"] - (pivot - long_trade["sl"])) < 1e-9
+    assert len(short_trade["tp"]) == 1
+    assert abs(short_trade["tp"][0] - (pivot - long_trade["tp"][0])) < 1e-9
+    assert short_trade["metadata"]["trigger_index"] == long_trade["metadata"]["trigger_index"]
+    assert short_trade["metadata"]["c_depth"] == long_trade["metadata"]["c_depth"]
+    assert short_result["risk"]["accepted"]
+    assert abs(short_result["risk"]["rr"] - long_result["risk"]["rr"]) < 1e-9
+    # Fees and slippage scale with the entry price, so size is not mirror-invariant.
+    assert short_result["risk"]["position_size"] > 0
 
 
 def test_confirmed_impulse_pair_survives_unconfirmed_extension() -> None:
