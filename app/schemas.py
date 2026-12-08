@@ -39,6 +39,17 @@ class AnalysisResponse(BaseModel):
     created_at: datetime
 
 
+class BacktestJobRequest(BaseModel):
+    symbol: str = Field(min_length=3, max_length=40)
+    timeframe: Literal["1h", "1D", "1W"]
+    strategy: Literal["fibdiv", "fib_reaction"]
+
+    @model_validator(mode="after")
+    def normalize_symbol(self) -> "BacktestJobRequest":
+        self.symbol = self.symbol.strip().upper().replace("-", "/")
+        return self
+
+
 class BacktestRunSummary(BaseModel):
     model_config = {"from_attributes": True}
 

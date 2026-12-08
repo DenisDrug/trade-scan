@@ -276,6 +276,35 @@
           <p class="form-error" id="history-error" role="alert" hidden></p>
         </form>
 
+        <form class="history-form backtest-run" id="backtest-form" novalidate>
+          <div class="backtest-run__controls">
+            <div class="field">
+              <label for="backtest-strategy">Стратегия</label>
+              <select id="backtest-strategy" name="strategy">
+                <option value="fibdiv">FibDiv</option>
+                <option value="fib_reaction">FibReaction</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="backtest-timeframe">Таймфрейм</label>
+              <select id="backtest-timeframe" name="timeframe">
+                <option value="1h">1h</option>
+                <option value="1D">1D</option>
+                <option value="1W">1W</option>
+              </select>
+            </div>
+            <button class="run-button history-form__submit" id="backtest-submit" type="submit">Запустить бэктест</button>
+          </div>
+          <p class="hint">Бэктест считается на сервере по сохранённым свечам и занимает несколько минут. Страница остаётся доступной.</p>
+          <p class="form-error" id="backtest-error" role="alert" hidden></p>
+        </form>
+
+        <div class="backtest-job" id="backtest-job" role="status" aria-live="polite" hidden>
+          <span class="backtest-job__dot" aria-hidden="true"></span>
+          <p class="backtest-job__text" id="backtest-job-text"></p>
+          <span class="backtest-job__timer" id="backtest-job-timer">00:00</span>
+        </div>
+
         <p class="history-status" id="history-status" role="status" hidden></p>
 
         <article class="best" id="history-best" aria-labelledby="best-title" hidden>

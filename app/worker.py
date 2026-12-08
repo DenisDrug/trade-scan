@@ -1,13 +1,24 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
 import httpx
+from arq import func as arq_func
 from arq.connections import RedisSettings
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
+from app.backtest.engine import BacktestConfig
+from app.backtest.jobs import (
+    BACKTEST_CANDLE_LIMIT,
+    BACKTEST_DEPOSIT,
+    BACKTEST_RISK_PCT,
+    BACKTEST_WALK_FORWARD_FOLDS,
+    release_lock,
+    write_status,
+)
+from app.backtest.store import run_stored_backtest
 from app.config import settings
 from app.confluence import ConfluenceContext, evaluate_confluence
 from app.db import SessionLocal
@@ -413,7 +424,59 @@ async def run_analysis(ctx: dict[str, object], analysis_id: str) -> None:
         session.commit()
 
 
+async def run_backtest_job(
+    ctx: dict[str, object],
+    job_id: str,
+    symbol: str,
+    timeframe: str,
+    strategy: str,
+    queued_at: str,
+) -> None:
+    redis = cast(Any, ctx["redis"])
+    status: dict[str, Any] = {
+        "id": job_id,
+        "state": "running",
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "strategy": strategy,
+        "queued_at": queued_at,
+        "started_at": datetime.now(UTC).isoformat(),
+        "finished_at": None,
+        "run_id": None,
+        "error": None,
+    }
+    await write_status(redis, status)
+    try:
+        config = BacktestConfig(
+            symbol=symbol,
+            timeframe=timeframe,
+            strategy=cast(Literal["fibdiv", "fib_reaction"], strategy),
+            deposit=BACKTEST_DEPOSIT,
+            risk_pct=BACKTEST_RISK_PCT,
+            walk_forward_folds=BACKTEST_WALK_FORWARD_FOLDS,
+        )
+
+        def run() -> str:
+            with SessionLocal() as session:
+                record = run_stored_backtest(
+                    session, config, candle_limit=BACKTEST_CANDLE_LIMIT
+                )
+                return str(record.id)
+
+        run_id = await asyncio.to_thread(run)
+        status.update(state="completed", run_id=run_id)
+    except Exception as exc:
+        status.update(state="failed", error=type(exc).__name__)
+    finally:
+        status["finished_at"] = datetime.now(UTC).isoformat()
+        await write_status(redis, status)
+        await release_lock(redis, job_id)
+
+
 class WorkerSettings:
-    functions = [run_analysis]
+    functions = [
+        run_analysis,
+        arq_func(run_backtest_job, timeout=settings.backtest_job_timeout_seconds),
+    ]
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
     max_jobs = 10

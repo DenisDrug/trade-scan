@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     news_timeout_seconds: float = 10.0
     news_freshness_hours: float = 6.0
     news_max_items: int = 100
+    backtest_job_timeout_seconds: int = 1800
     web_origins: list[str] = [
         "http://localhost:8080",
         "http://127.0.0.1:8080",

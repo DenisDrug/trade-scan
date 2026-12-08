@@ -18,9 +18,9 @@ For a server trial, both web and API host ports are bound to loopback. The serve
 
 ## Web UI
 
-`web/` is a dependency-free page served by the Compose `web` service on port 8080. It lets the user choose a symbol and FibDiv timeframe (1h–1w), submit an analysis with a deposit, watch `queued`/`running`, and read either the accepted trade (entry, stop, targets, R:R, position size) or the exact `no_trade` reason. The page polls `GET /analyze/{id}` and never sends orders. A topbar switch opens the backtest history view, which reads `GET /backtest/{symbol}` and shows the latest run per strategy/timeframe plus the best run by `expectancy_r`; it never starts a backtest.
+`web/` is a dependency-free page served by the Compose `web` service on port 8080. It lets the user choose a symbol and FibDiv timeframe (1h–1w), submit an analysis with a deposit, watch `queued`/`running`, and read either the accepted trade (entry, stop, targets, R:R, position size) or the exact `no_trade` reason. The page polls `GET /analyze/{id}` and never sends orders. A topbar switch opens the backtest view. It shows the latest run per strategy/timeframe (from `GET /backtest/{symbol}`) and the best run by `expectancy_r`. From the same view you can start one backtest: the API queues it for the worker, the page shows a status banner with a timer, and the table refreshes when the run is saved. The page stays usable while the backtest runs.
 
-Nginx serves static files and proxies only `/health`, `/symbols`, `/analyze`, `/analyze/{id}`, and `/backtest/{symbol}` to the API service. Hosted pages use relative root paths, so the browser makes same-origin requests. Opening the file directly is not supported for normal use; use the web service at `http://localhost:8080`.
+Nginx serves static files and proxies only `/health`, `/symbols`, `/analyze`, `/analyze/{id}`, and `/backtest/` (history, `POST /backtest/jobs`, `GET /backtest/jobs/current`) to the API service. Hosted pages use relative root paths, so the browser makes same-origin requests. Opening the file directly is not supported for normal use; use the web service at `http://localhost:8080`.
 
 The Save option is stored by migration `0002_analysis_save` (upgrade from `0001_stage1_mvp`). Run migrations through the project's normal migration process when deploying; migration files are not applied automatically by the application.
 
@@ -65,6 +65,8 @@ print(result.metrics["winrate"], result.metrics["expectancy_r"])
 
 For stored candles, run the CLI with the API's database configuration. In Compose: `docker compose exec api python -m app.backtest.cli --symbol BTC/USDT --timeframe 1h --strategy fib_reaction --candle-limit 5000 --walk-forward-folds 3`. From a host virtualenv use `.venv/bin/python -m app.backtest.cli ...` when its `DATABASE_URL` reaches the same database. The command reads the database, writes the run, and prints its metrics; it makes no exchange requests.
 
+Backtests from the web UI: `POST /backtest/jobs` with `{"symbol", "timeframe", "strategy"}` queues one run for the worker and returns `202` with the job status. Allowed symbols are BTC/USDT, BNB/USDT, SOL/USDT, LINK/USDT, and TON/USDT; allowed timeframes are 1h, 1D, and 1W (the timeframes with stored candles). Each run uses deposit 10 000, risk 1%, 5000 stored bars, and 3 walk-forward folds. Only one backtest runs at a time: a second request gets `409` until the first finishes. Redis holds the job state (`GET /backtest/jobs/current` returns `idle`, `queued`, `running`, `completed`, or `failed`) and a lock that expires after the job timeout plus one minute. The worker stops a backtest after `BACKTEST_JOB_TIMEOUT_SECONDS` (1800 by default). Access is not authenticated yet, which is acceptable only while a single operator uses the service.
+
 Limitations: the walk-forward report measures stability across sequential out-of-sample folds but does not optimize strategy parameters; fills use the next open rather than a limit order at the signal price; breakeven is activated on the bar after TP1; and there is no scheduled backtest job. Tests use synthetic bars and never read the database.
 
 The worker fetches public OHLCV through ccxt, trying Binance, Bybit, then OKX. Stored candles are unique by symbol, timeframe, and timestamp; requests ask providers for data after the latest cached candle and upsert only new data. Exchange limits and transient retries are configurable. No exchange credentials are supported or needed.
@@ -77,7 +79,7 @@ Create the local environment with Python 3.12 and the declared dev dependencies:
 
 All runtime settings are environment variables documented in `.env.example`. Compose's local PostgreSQL credentials are development defaults only; replace them for non-local use. `WEB_ORIGINS` controls which browser origins may call the API. No secrets or API keys are included.
 
-The initial stage 7 web UI covers the scan-and-read flow and the backtest history screen; charts remain out of scope.
+The initial stage 7 web UI covers the scan-and-read flow, the backtest history screen, and starting a web backtest; charts remain out of scope.
 
 ## Confluence core (stage 5 start)
 

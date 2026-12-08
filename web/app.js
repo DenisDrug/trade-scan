@@ -29,6 +29,19 @@ const historyEmpty = $("history-empty");
 const historyEmptyCopy = $("history-empty-copy");
 const historyBody = $("history-body");
 const historySymbols = $("history-symbols");
+const backtestForm = $("backtest-form");
+const backtestSubmit = $("backtest-submit");
+const backtestError = $("backtest-error");
+const backtestStrategy = $("backtest-strategy");
+const backtestTimeframe = $("backtest-timeframe");
+const backtestJob = $("backtest-job");
+const backtestJobText = $("backtest-job-text");
+const backtestJobTimer = $("backtest-job-timer");
+const BACKTEST_SYMBOLS = ["BTC/USDT", "BNB/USDT", "SOL/USDT", "LINK/USDT", "TON/USDT"];
+const BACKTEST_POLL_MS = 3000;
+let backtestPollTimer = null;
+let backtestTimerId = null;
+let backtestStartedAt = null;
 
 const states = Array.from(document.querySelectorAll(".state[data-state]"));
 const verdict = $("verdict");
@@ -582,6 +595,142 @@ async function loadHistory(event) {
   }
 }
 
+function formatElapsed(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = String(Math.floor(total / 60)).padStart(2, "0");
+  const seconds = String(total % 60).padStart(2, "0");
+  return `${minutes}:${seconds}`;
+}
+
+function updateBacktestTimer() {
+  if (backtestStartedAt === null) return;
+  backtestJobTimer.textContent = formatElapsed(Date.now() - backtestStartedAt);
+}
+
+function stopBacktestTimer() {
+  if (backtestTimerId !== null) window.clearInterval(backtestTimerId);
+  backtestTimerId = null;
+}
+
+function setBacktestActive(active) {
+  backtestSubmit.disabled = active;
+}
+
+function backtestLabel(job) {
+  return `${job.symbol} ${job.timeframe} · ${strategyLabel(job.strategy)}`;
+}
+
+function renderBacktestJob(job) {
+  const started = Date.parse(job.started_at || job.queued_at);
+  backtestStartedAt = Number.isNaN(started) ? Date.now() : started;
+  backtestJob.hidden = false;
+  backtestJob.dataset.state = job.state;
+  backtestJobText.textContent = job.state === "queued"
+    ? `Бэктест ${backtestLabel(job)} в очереди. Страница доступна, результат появится здесь.`
+    : `Идёт бэктест ${backtestLabel(job)}. Страница доступна, результат появится здесь.`;
+  updateBacktestTimer();
+  if (backtestTimerId === null) backtestTimerId = window.setInterval(updateBacktestTimer, 1000);
+}
+
+function finishBacktestJob(job) {
+  stopBacktestTimer();
+  backtestStartedAt = null;
+  setBacktestActive(false);
+  backtestJob.hidden = false;
+  backtestJobTimer.textContent = "";
+  if (job.state === "completed") {
+    backtestJob.dataset.state = "completed";
+    backtestJobText.textContent = `Бэктест ${backtestLabel(job)} завершён. Прогон сохранён, таблица обновлена.`;
+    historySymbol.value = job.symbol;
+    void loadHistory();
+  } else {
+    backtestJob.dataset.state = "failed";
+    backtestJobText.textContent = `Бэктест ${backtestLabel(job)} завершился ошибкой: ${job.error || "неизвестная причина"}.`;
+  }
+}
+
+function pollBacktestJob() {
+  backtestPollTimer = window.setTimeout(async () => {
+    backtestPollTimer = null;
+    try {
+      const response = await fetch(`${API_BASE}/backtest/jobs/current`, { cache: "no-store" });
+      if (!response.ok) throw new Error(await readApiError(response));
+      const job = await response.json();
+      if (job.state === "queued" || job.state === "running") {
+        renderBacktestJob(job);
+        pollBacktestJob();
+      } else if (job.state === "completed" || job.state === "failed") {
+        finishBacktestJob(job);
+      } else {
+        stopBacktestTimer();
+        backtestStartedAt = null;
+        backtestJob.hidden = true;
+        setBacktestActive(false);
+      }
+    } catch (error) {
+      pollBacktestJob();
+    }
+  }, BACKTEST_POLL_MS);
+}
+
+async function checkBacktestJob() {
+  try {
+    const response = await fetch(`${API_BASE}/backtest/jobs/current`, { cache: "no-store" });
+    if (!response.ok) return;
+    const job = await response.json();
+    if (job.state === "queued" || job.state === "running") {
+      setBacktestActive(true);
+      renderBacktestJob(job);
+      if (backtestPollTimer === null) pollBacktestJob();
+    } else {
+      setBacktestActive(false);
+    }
+  } catch (error) {
+    setBacktestActive(false);
+  }
+}
+
+async function startBacktestJob(event) {
+  event.preventDefault();
+  backtestError.hidden = true;
+  const symbol = normalizeSymbol(historySymbol.value || symbolSelect.value);
+  if (!SYMBOL_PATTERN.test(symbol) || !BACKTEST_SYMBOLS.includes(symbol)) {
+    backtestError.textContent = `Бэктест доступен для ${BACKTEST_SYMBOLS.join(", ")}.`;
+    backtestError.hidden = false;
+    historySymbol.focus();
+    return;
+  }
+  historySymbol.value = symbol;
+  setBacktestActive(true);
+  try {
+    const response = await fetch(`${API_BASE}/backtest/jobs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify({
+        symbol,
+        timeframe: backtestTimeframe.value,
+        strategy: backtestStrategy.value,
+      }),
+    });
+    if (response.status === 409) {
+      backtestError.textContent = "Бэктест уже идёт. Страница покажет результат, когда он закончится.";
+      backtestError.hidden = false;
+      setBacktestActive(false);
+      await checkBacktestJob();
+      return;
+    }
+    if (!response.ok) throw new Error(await readApiError(response));
+    const job = await response.json();
+    renderBacktestJob(job);
+    if (backtestPollTimer === null) pollBacktestJob();
+  } catch (error) {
+    setBacktestActive(false);
+    backtestError.textContent = `Не удалось запустить бэктест: ${error.message || "неизвестная ошибка"}`;
+    backtestError.hidden = false;
+  }
+}
+
 function reasonInfo(code) {
   if (code && REASONS[code]) return REASONS[code];
   const raw = String(code || "no_trade");
@@ -1100,6 +1249,8 @@ for (const tab of viewTabs) {
   tab.addEventListener("click", () => setView(tab.dataset.viewTarget));
 }
 historyForm.addEventListener("submit", loadHistory);
+backtestForm.addEventListener("submit", startBacktestJob);
+void checkBacktestJob();
 historySymbol.addEventListener("input", () => {
   historyTouched = true;
 });

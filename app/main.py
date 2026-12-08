@@ -1,7 +1,8 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated
-from uuid import UUID
+from datetime import UTC, datetime
+from typing import Annotated, Any
+from uuid import UUID, uuid4
 
 from arq import create_pool
 from arq.connections import RedisSettings
@@ -12,6 +13,13 @@ from redis import Redis
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from app.backtest.jobs import (
+    BACKTEST_SYMBOLS,
+    acquire_lock,
+    read_status,
+    release_lock,
+    write_status,
+)
 from app.backtest.store import get_latest_runs, normalize_symbol
 from app.config import settings
 from app.db import get_session
@@ -20,6 +28,7 @@ from app.schemas import (
     AnalysisResponse,
     AnalyzeAccepted,
     AnalyzeRequest,
+    BacktestJobRequest,
     BacktestResponse,
     BacktestRunSummary,
 )
@@ -97,6 +106,50 @@ def get_analysis(analysis_id: UUID, session: DbSession) -> Analysis:
     if result is None:
         raise HTTPException(status_code=404, detail="analysis not found")
     return result
+
+
+@app.post("/backtest/jobs", status_code=202)
+async def start_backtest_job(request: BacktestJobRequest) -> dict[str, Any]:
+    if request.symbol not in BACKTEST_SYMBOLS:
+        raise HTTPException(status_code=422, detail="symbol is not enabled for backtests")
+    redis = app.state.arq_pool
+    job_id = str(uuid4())
+    if not await acquire_lock(redis, job_id):
+        raise HTTPException(status_code=409, detail="a backtest is already running")
+    status: dict[str, Any] = {
+        "id": job_id,
+        "state": "queued",
+        "symbol": request.symbol,
+        "timeframe": request.timeframe,
+        "strategy": request.strategy,
+        "queued_at": datetime.now(UTC).isoformat(),
+        "started_at": None,
+        "finished_at": None,
+        "run_id": None,
+        "error": None,
+    }
+    try:
+        await write_status(redis, status)
+        await redis.enqueue_job(
+            "run_backtest_job",
+            job_id,
+            request.symbol,
+            request.timeframe,
+            request.strategy,
+            status["queued_at"],
+        )
+    except Exception:
+        await release_lock(redis, job_id)
+        status.update(state="failed", error="worker_queue_unavailable")
+        await write_status(redis, status)
+        raise HTTPException(status_code=503, detail="backtest queue unavailable") from None
+    return status
+
+
+@app.get("/backtest/jobs/current")
+async def current_backtest_job() -> dict[str, Any]:
+    status = await read_status(app.state.arq_pool)
+    return status or {"state": "idle"}
 
 
 @app.get("/backtest/{symbol:path}", response_model=BacktestResponse)
