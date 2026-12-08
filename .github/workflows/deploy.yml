@@ -166,7 +166,10 @@ jobs:
 
           # Recreate changed application services; keep DB/Redis volumes and services.
           docker compose up -d --no-deps api worker </dev/null
-          docker compose up -d web db redis </dev/null
+          docker compose up -d db redis </dev/null
+          # nginx resolves the API container name at startup. Recreate it on every
+          # deploy so it picks up the API's new address instead of returning 502.
+          docker compose up -d --force-recreate --no-deps web </dev/null
 
           # Wait for the API health endpoint inside the API container.
           attempt=0
