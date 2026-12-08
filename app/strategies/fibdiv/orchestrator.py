@@ -13,7 +13,12 @@ from app.strategies.contracts import StrategySignal
 from app.strategies.fibdiv.abcd import ABCDGrid, choose_b
 from app.strategies.fibdiv.trend import Candle, Direction, Extremum, TrendAutomaton
 from app.strategies.fibdiv.trendlines import Ray, build_rays, daily_adjust
-from app.strategies.fibdiv.zones import ITEventTracker, TrendEvent, zones_and_bias
+from app.strategies.fibdiv.zones import (
+    ITEventTracker,
+    TrendEvent,
+    remove_stale_rays,
+    zones_and_bias,
+)
 
 
 def candle_index(timestamp: datetime) -> int:
@@ -358,13 +363,6 @@ def analyze(
         )
     direction: Literal["long", "short"] = "long" if state.direction == Direction.UP else "short"
     expected_bias = "Buy" if direction == "long" else "Sell"
-    trend_end = trend_bars[-1]
-    htf_rays = build_rays(trend_bars, state.extrema, state.direction, trend_end.index)
-    if not htf_rays:
-        return no_trade(
-            "ray_unavailable", timeframe=timeframe, metadata={"trend_timeframe": trend_tf}
-        )
-
     # Replay HTF and daily events in chronological order. Daily anchors are explicitly
     # mapped from timestamp to local daily indices; events are consumed only after confirmation.
     daily_tracker = ITEventTracker()
@@ -394,26 +392,44 @@ def analyze(
             if mapped_ray is not None:
                 causal.append(mapped_ray)
         adjusted = daily_adjust(causal, daily[: d_i + 1], bar.index)
-        if adjusted:
-            mapped = adjusted
+        # Reset to the current replay: a direction change or the end of the
+        # visible envelope must not keep rays from an earlier HTF state.
+        mapped = remove_stale_rays(adjusted, daily[: d_i + 1], bar.close, bar.index)
+        if mapped:
             events.extend(daily_tracker.update(mapped, bar, "1D", bar.index))
+    # Events from rays that the latest replay removed must not keep the old bias.
+    current_ray_keys = {(ray.a.index, ray.b.index) for ray in mapped}
+    active_events = [
+        event for event in events if (event.ray.a.index, event.ray.b.index) in current_ray_keys
+    ]
     zones = (
-        zones_and_bias(mapped, daily[-1].close, daily[-1].index, events)
+        zones_and_bias(mapped, daily[-1].close, daily[-1].index, active_events)
         if daily and mapped
         else None
     )
-    if zones is None or zones.bias != expected_bias or not zones.bias_confirmed:
+    if zones is None:
+        return no_trade(
+            "ray_unavailable",
+            timeframe=timeframe,
+            metadata={
+                "trend_timeframe": trend_tf,
+                "trend_direction": state.direction.value,
+                "closed_candles": {key: len(value) for key, value in selected.items()},
+                "confirmed_extrema": sum(1 for point in state.extrema if point.confirmed),
+            },
+        )
+    if zones.bias != expected_bias or not zones.bias_confirmed:
         return no_trade(
             "confirmed_bias_unavailable",
             timeframe=timeframe,
-            metadata={"trend_timeframe": trend_tf, "bias": zones.bias if zones else None},
+            metadata={"trend_timeframe": trend_tf, "bias": zones.bias},
         )
 
     # The selected bias is available only once its causal daily event's candle
     # has closed. Working-timeframe bars closing before that point cannot trigger.
     bias_events = [
         event
-        for event in events
+        for event in active_events
         if event.index < len(daily_rows)
         and event.direction == ("up" if expected_bias == "Buy" else "down")
         and event.type.value in {"rejection", "breakout", "breakout_confirmed"}

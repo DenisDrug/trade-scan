@@ -39,6 +39,8 @@ Local behavior tests: `.venv/bin/pytest -q tests/test_fib_reaction.py tests/test
 
 `app.backtest` reuses the production strategies instead of a second implementation. `run_backtest(config, candles)` replays the working timeframe bar by bar. At the close of each bar it calls `fibdiv.analyze` or `fib_reaction.analyze` with only rows whose `bar_close` has passed; a partial daily, weekly, or monthly bar never enters a decision. `evaluate_bar` exposes the same decision for causality tests. When higher-timeframe candles are not supplied, the engine resamples them from the working rows, so long FibDiv histories need enough working bars.
 
+FibDiv trendlines follow the spec's all-wick construction: the lower/upper convex hull is built over every closed candle wick of the trend timeframe, A is the global extreme of the loaded window, and each envelope edge is exposed only after its B pivot passes the three-candle rule. If no edge is available at the latest closed daily bar, the analysis returns `ray_unavailable` with the trend timeframe, direction, confirmed-extrema count, and closed-candle counts in `signal.metadata`; rays invalidated by a new extreme are removed during the daily replay instead of being reused.
+
 Signals are generated at a closed bar and filled at the next bar's open with slippage. The engine keeps one simulated position per strategy, skips a repeated identical setup key, and checks the stop before any target when a single bar spans both levels. FibDiv Save mode exits half at TP1, moves the remaining stop to breakeven, and exits the rest at TP2. Fees and slippage use `DEFAULT_FEE_RATE` and `DEFAULT_SLIPPAGE_RATE`; `run_backtest` may override them, and the same values are passed to the FibDiv R:R gate.
 
 Each run stores:

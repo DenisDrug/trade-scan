@@ -194,23 +194,39 @@ def test_ray_mapping_waits_for_weekly_and_monthly_confirmation_close() -> None:
 def test_weekly_fallback_long_pipeline_with_exact_ohlcv_aggregation() -> None:
     """Trace one unmocked long path using exactly aggregated HTF bars."""
     direction = Direction.UP
-    values = [
-        (5, 8), (6, 9), (7, 10), (6, 11), (7, 10), (6, 9),
-        (4, 8), (6, 9), (7, 10), (8, 11),
-    ]
-    # Start from daily bars, then derive every weekly OHLCV field exactly.
+    # A steady weekly uptrend: wick lows sit on the A->B support line and the
+    # support ray stays visible while weekly bars extend it. The daily tape
+    # rejects A at day 28, breaks down through the ray in week 5 (without
+    # undercutting A), then reclaims and confirms the ray by day 43.
+    start = datetime(2024, 1, 1, tzinfo=UTC)
     daily_rows = []
-    for day in range(100):
-        ts = datetime(2024, 1, 1, tzinfo=UTC) + timedelta(days=day)
-        week_i = min(day // 7, len(values) - 1)
-        low, high = values[week_i]
-        daily_rows.append(dict(timestamp=ts, open=low, high=high, low=low,
-                               close=(low + high) / 2, volume=1))
-    # Day 63 closes at 0.5, below level 1 (A=4): a closed-candle break of the grid.
-    # The expected grid_invalidated outcome is therefore correct; this fixture is a negative case.
-    daily_rows[63].update(open=0.5, high=1, low=0, close=0.5)
-    daily_rows[64].update(open=1, high=8, low=0, close=7)
-    daily_rows[65].update(open=7, high=9, low=6, close=8)
+    for week in range(15):
+        week_low, week_high = 10 + week, 12 + week
+        for offset in range(7):
+            day = week * 7 + offset
+            line = 10 + day / 7
+            if week == 5:
+                low = 15.0
+                high = 18.0
+                open_, close_ = (
+                    (15.0, 15.1) if offset == 0
+                    else (15.1, 15.05) if offset == 1
+                    else (15.05, 15.0) if offset == 2
+                    else (15.0, 15.2)
+                )
+            elif week == 6 and offset == 0:
+                low, high, open_, close_ = 16.0, 18.5, 16.0, 16.5
+            elif week == 6 and offset == 1:
+                low, high, open_, close_ = 16.1, 18.5, 16.5, 16.6
+            else:
+                low = week_low if offset == 0 else max(week_low, line + 0.05)
+                high = week_high
+                open_ = low
+                close_ = max(low + 0.4, line + 0.4)
+            daily_rows.append(dict(
+                timestamp=start + timedelta(days=day), open=open_, high=high,
+                low=low, close=close_, volume=1,
+            ))
     weekly_rows = aggregate_weekly(daily_rows)
     assert len(weekly_rows) == 15
     assert weekly_rows == aggregate_weekly(daily_rows)
@@ -253,10 +269,10 @@ def test_weekly_fallback_long_pipeline_with_exact_ohlcv_aggregation() -> None:
             previous_key = key
             all_events.extend(tracker.update(adjusted, candle, "1D", candle.index))
     assert causal_ray is not None
-    assert previous_key == (causal_ray.a.index, causal_ray.b.index)
+    assert previous_key == (causal_ray.a.index, causal_ray.b.index) == (0, 7)
     confirmed = [event for event in all_events
                  if event.type == EventType.BREAKOUT_CONFIRMED]
-    assert confirmed, (
+    assert any(event.direction == "up" for event in confirmed), (
         direction,
         causal_ray,
         [(e.type, e.index, e.direction) for e in all_events],
@@ -271,11 +287,43 @@ def test_weekly_fallback_long_pipeline_with_exact_ohlcv_aggregation() -> None:
         candles={"1D": daily_rows, "1W": weekly_rows},
         deposit=1000,
         risk_pct=0.01,
-        now=datetime(2024, 6, 1, tzinfo=UTC),
+        now=start + timedelta(days=len(daily_rows) + 1),
     )
-    # Correction bars before the bias event warm the grid; day 63 closes below level 1
-    # (A=4), breaking the grid before the bias becomes available.
-    assert result["reason"] == "grid_invalidated", result
+    # The weekly fallback resolves the Buy bias; the working-timeframe
+    # correction has no qualifying countertrend breakout in this tape.
+    assert result["reason"] == "countertrend_ray_breakout_unavailable", result
+    assert result["signal"]["metadata"]["bias"] == "Buy"
+
+
+def test_deep_break_below_global_low_clears_old_ray_state() -> None:
+    """A crash below the current A must reset the HTF hull instead of reusing old rays."""
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    values = [
+        (5, 8), (6, 9), (7, 10), (6, 11), (7, 10),
+        (6, 9), (4, 8), (6, 9), (7, 10), (8, 11),
+    ]
+    daily_rows = []
+    for day in range(100):
+        low, high = values[min(day // 7, len(values) - 1)]
+        daily_rows.append(dict(
+            timestamp=start + timedelta(days=day), open=low, high=high, low=low,
+            close=(low + high) / 2, volume=1,
+        ))
+    daily_rows[63].update(open=0.5, high=1, low=0, close=0.5)
+    daily_rows[64].update(open=1, high=8, low=0, close=7)
+    daily_rows[65].update(open=7, high=9, low=6, close=8)
+    weekly_rows = aggregate_weekly(daily_rows)
+    result = analyze(
+        symbol="BTC/USDT",
+        timeframe="1D",
+        candles={"1D": daily_rows, "1W": weekly_rows},
+        deposit=1000,
+        risk_pct=0.01,
+        now=start + timedelta(days=101),
+    )
+    assert result["reason"] == "ray_unavailable", result
+    assert result["signal"]["metadata"]["trend_direction"] == "UP"
+    assert result["signal"]["metadata"]["closed_candles"]["1W"] == 14
 
 
 def test_stage_three_candidate_geometry_is_valid_and_has_rr_above_three() -> None:

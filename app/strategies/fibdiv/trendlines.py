@@ -24,57 +24,127 @@ class Ray:
         )
 
 
-def build_rays(
-    candles: Sequence[Candle], extrema: Sequence[Extremum], direction: Direction, as_of_index: int
-) -> list[Ray]:
-    """Build rays using only closed candles and confirmed pivots through ``as_of_index``."""
-    candles = [c for c in candles if c.index <= as_of_index]
-    kind: Literal["low", "high"] = "low" if direction == Direction.UP else "high"
-    pivots = sorted(
-        (
-            p
-            for p in extrema
-            if p.index <= as_of_index
-            and p.confirmed
-            and p.confirmation_index is not None
-            and p.confirmation_index <= as_of_index
-            and p.kind == kind
-        ),
-        key=lambda p: p.index,
-    )
-    # The lower/upper hull discards interior or collinear middle points, retaining
-    # the earlier point on a tie. For a lower hull cross <= 0; upper hull >= 0.
+def _confirmation_index(
+    candles: Sequence[Candle],
+    position: int,
+    kind: Literal["low", "high"],
+    as_of_index: int,
+) -> int | None:
+    """Confirm a pivot with the three-candle rule, without look-ahead.
+
+    A low is valid when the next candle does not undercut it, no later candle
+    undercuts it before confirmation, and a candle then trades above the next
+    candle's high. The mirror rule applies to a high. The returned index is the
+    candle that confirms the pivot.
+    """
+    if position + 1 >= len(candles):
+        return None
+    pivot, second = candles[position], candles[position + 1]
+    if second.index > as_of_index:
+        return None
+    if kind == "low":
+        if second.low < pivot.low:
+            return None
+        for bar in candles[position + 2 :]:
+            if bar.index > as_of_index:
+                break
+            if bar.low < pivot.low:
+                return None
+            if bar.high > second.high:
+                return bar.index
+        return None
+    if second.high > pivot.high:
+        return None
+    for bar in candles[position + 2 :]:
+        if bar.index > as_of_index:
+            break
+        if bar.high > pivot.high:
+            return None
+        if bar.low < second.low:
+            return bar.index
+    return None
+
+
+def _envelope(
+    candles: Sequence[Candle], kind: Literal["low", "high"], direction: Direction
+) -> list[Extremum]:
+    """Lower/upper convex hull over every wick in the causal window."""
+    # The lower/upper hull discards interior points and keeps the earliest point
+    # of a collinear run. Keeping the earlier anchor means an already confirmed B
+    # does not disappear when later wicks extend the same support/resistance line.
     hull: list[Extremum] = []
-    for point in pivots:
-        if hull and point.index <= hull[-1].index:
-            continue
+    for candle in candles:
+        point = Extremum(candle.index, candle.low if kind == "low" else candle.high, kind)
+        collinear = False
         while len(hull) >= 2:
             p, q = hull[-2:]
             cross = (q.index - p.index) * (point.price - q.price) - (q.price - p.price) * (
                 point.index - q.index
             )
-            if (direction == Direction.UP and cross <= 0) or (
-                direction == Direction.DOWN and cross >= 0
+            if cross == 0:
+                collinear = True
+                break
+            if (direction == Direction.UP and cross < 0) or (
+                direction == Direction.DOWN and cross > 0
             ):
                 hull.pop()
             else:
                 break
-        hull.append(point)
+        if not collinear:
+            hull.append(point)
+    return hull
+
+
+def build_rays(
+    candles: Sequence[Candle], extrema: Sequence[Extremum], direction: Direction, as_of_index: int
+) -> list[Ray]:
+    """Build the current trend's envelope from all wicks, gated by confirmed B pivots."""
+    candles = [c for c in candles if c.index <= as_of_index]
+    if len(candles) < 2:
+        return []
+    kind: Literal["low", "high"] = "low" if direction == Direction.UP else "high"
+    positions = {candle.index: position for position, candle in enumerate(candles)}
+    known = {
+        (point.index, point.price): point
+        for point in extrema
+        if point.index <= as_of_index
+        and point.kind == kind
+        and point.confirmed
+        and point.confirmation_index is not None
+        and point.confirmation_index <= as_of_index
+    }
+    # A is the global extreme of the move; earlier candles cannot be a support
+    # edge of the current direction. This also removes descending artifacts at
+    # the left edge of the loaded history.
+    if direction == Direction.UP:
+        start = min(range(len(candles)), key=lambda i: (candles[i].low, candles[i].index))
+    else:
+        start = max(range(len(candles)), key=lambda i: (candles[i].high, -candles[i].index))
+    hull = _envelope(candles[start:], kind, direction)
+
+    def anchor(point: Extremum) -> Extremum | None:
+        matched = known.get((point.index, point.price))
+        if matched is not None:
+            return matched
+        position = positions[point.index]
+        confirmation = _confirmation_index(candles, position, kind, as_of_index)
+        if confirmation is None:
+            return None
+        return Extremum(point.index, point.price, kind, True, confirmation)
+
     rays: list[Ray] = []
     for left, right in zip(hull, hull[1:], strict=False):
         if right.index <= left.index:
             continue
-        candidate = Ray(left, right, direction, "outer" if not rays else "inner")
-        segment = [c for c in candles if left.index <= c.index <= right.index]
-        # Supporting lower/upper edges may touch wick boundaries, never cross them.
-        clear = all(
-            candidate.value_at(c.index) <= c.low
-            if direction == Direction.UP
-            else candidate.value_at(c.index) >= c.high
-            for c in segment
+        # The spec gates an IT on a confirmed B. A may be the raw global extreme
+        # or the previous confirmed B; its own confirmation is not required.
+        right_point = anchor(right)
+        if right_point is None:
+            continue
+        left_point = known.get((left.index, left.price)) or Extremum(
+            left.index, left.price, kind, True, left.index
         )
-        if clear:
-            rays.append(candidate)
+        rays.append(Ray(left_point, right_point, direction, "outer" if not rays else "inner"))
     return rays
 
 

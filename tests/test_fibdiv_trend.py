@@ -293,23 +293,31 @@ def test_tracker_waits_for_ray_b_confirmation_before_events_or_state() -> None:
 
 
 def test_upper_and_lower_envelopes_use_matching_pivots_for_both_directions() -> None:
-    candles = [
-        bar(i, lo, hi) for i, (lo, hi) in enumerate([(5, 10), (6, 9), (4, 11), (7, 8), (3, 12)])
+    lower_candles = [
+        bar(i, lo, hi)
+        for i, (lo, hi) in enumerate([(5, 10), (6, 9), (4, 11), (6, 8), (9, 10), (11, 12)])
     ]
-    lows = [Extremum(i, c.low, "low") for i, c in enumerate(candles)]
-    highs = [Extremum(i, c.high, "high") for i, c in enumerate(candles)]
-    lower = build_rays(candles, lows, Direction.UP, as_of_index=4)
-    upper = build_rays(candles, highs, Direction.DOWN, as_of_index=4)
+    upper_candles = [
+        bar(i, lo, hi)
+        for i, (lo, hi) in enumerate(
+            [(5, 10), (6, 9), (4, 11), (5, 9), (6, 10.5), (7, 8), (5, 8.5)]
+        )
+    ]
+    lower = build_rays(lower_candles, [], Direction.UP, as_of_index=5)
+    upper = build_rays(upper_candles, [], Direction.DOWN, as_of_index=6)
     assert lower and upper
     assert all(ray.a.kind == ray.b.kind == "low" for ray in lower)
     assert all(ray.a.kind == ray.b.kind == "high" for ray in upper)
+    assert lower[0].a.index == upper[0].a.index == 2
+    assert lower[0].b.confirmation_index == 5
+    assert upper[0].b.confirmation_index == 6
     assert all(
-        ray.value_at(i) <= candles[i].low
+        ray.value_at(i) <= lower_candles[i].low
         for ray in lower
         for i in range(ray.a.index, ray.b.index + 1)
     )
     assert all(
-        ray.value_at(i) >= candles[i].high
+        ray.value_at(i) >= upper_candles[i].high
         for ray in upper
         for i in range(ray.a.index, ray.b.index + 1)
     )
@@ -403,12 +411,53 @@ def test_timeframe_matching_contract_is_documented_in_trend_code() -> None:
     assert "month IDs come from the matching daily candle" in source
 
 
-def test_late_confirmed_old_pivot_is_excluded_from_as_of_envelope() -> None:
-    candles = [bar(i, lo, hi) for i, (lo, hi) in enumerate([(5, 9), (6, 10), (4, 11), (7, 12)])]
-    old_late = Extremum(0, 1, "low", confirmation_index=3)
-    visible = Extremum(2, 4, "low", confirmation_index=2)
-    assert build_rays(candles, [old_late, visible], Direction.UP, 2) == []
-    assert build_rays(candles, [old_late, visible], Direction.UP, 3) != []
+def test_all_wick_envelope_ignores_late_confirmed_pivot_metadata() -> None:
+    candles = [
+        bar(i, lo, hi)
+        for i, (lo, hi) in enumerate([(4, 10), (5, 9), (6, 8), (7.5, 8), (8, 8), (9, 11)])
+    ]
+    # The old pivot price is not a wick, so the all-wick envelope never anchors on it.
+    old_late = Extremum(0, 1, "low", confirmation_index=5)
+    assert build_rays(candles, [old_late], Direction.UP, 2) == []
+    assert build_rays(candles, [old_late], Direction.UP, 4) == []
+    rays = build_rays(candles, [old_late], Direction.UP, 5)
+    assert rays
+    assert (rays[0].a.index, rays[0].a.price) == (0, 4)
+    assert (rays[0].b.index, rays[0].b.price, rays[0].b.confirmation_index) == (1, 5, 5)
+
+
+def test_all_wick_envelope_keeps_trending_series_with_shallow_interior_lows() -> None:
+    # The old confirmed-extrema hull (0,10)->(6,12) cut the wick at index 3.
+    # The all-wick envelope must keep that low as a confirmed B instead of
+    # discarding every ray on a normal trending series.
+    candles = [
+        bar(i, lo, hi)
+        for i, (lo, hi) in enumerate(
+            [(10, 11.5), (11, 12.5), (12, 13.5), (10.5, 13), (11.5, 14), (13, 15),
+             (12, 14), (13, 15), (14, 16)]
+        )
+    ]
+    machine = TrendAutomaton()
+    for candle in candles:
+        machine.update(candle)
+    assert machine.direction == Direction.UP
+    rays = build_rays(candles, machine.extrema, machine.direction, len(candles) - 1)
+    assert rays
+    assert (rays[0].a.index, rays[0].a.price) == (0, 10)
+    assert (rays[0].b.index, rays[0].b.price) == (3, 10.5)
+    assert rays[0].b.confirmation_index == 5
+
+
+def test_collinear_wick_extension_keeps_confirmed_b_ray() -> None:
+    # Later wicks continue the same support line; the earliest collinear point
+    # remains the confirmed B rather than being replaced by the unconfirmed
+    # last candle.
+    candles = [bar(i, 5 + 2 * i, 10 if i < 3 else 12) for i in range(4)]
+    rays = build_rays(candles, [], Direction.UP, 3)
+    assert len(rays) == 1
+    assert (rays[0].a.index, rays[0].a.price) == (0, 5)
+    assert (rays[0].b.index, rays[0].b.price) == (1, 7)
+    assert rays[0].b.confirmation_index == 3
 
 
 def test_future_daily_events_and_bias_inputs_are_ignored() -> None:
