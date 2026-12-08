@@ -1,0 +1,194 @@
+name: Deploy Trade Scan
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trade-scan-production
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install project and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run tests
+        run: python -m pytest -q -p no:cacheprovider
+
+      - name: Run Ruff
+        run: python -m ruff check .
+
+      - name: Run mypy
+        run: python -m mypy app
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: production
+
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+
+    steps:
+      - name: Check out tested revision
+        uses: actions/checkout@v4
+
+      - name: Validate deployment settings
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          missing=()
+          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
+            if [[ -z "${!name}" ]]; then
+              missing+=("$name")
+            fi
+          done
+
+          if (("${#missing[@]}")); then
+            printf '::error::Missing secrets: %s\n' "${missing[*]}"
+            exit 1
+          fi
+
+          if ! [[ "$DEPLOY_PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::DEPLOY_PORT must be numeric."
+            exit 1
+          fi
+
+      - name: Configure SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ssh_dir="$RUNNER_TEMP/trade-scan-ssh"
+          install -d -m 700 "$ssh_dir"
+
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_deploy"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/id_deploy" "$ssh_dir/known_hosts"
+
+          {
+            printf 'DEPLOY_KEY_FILE=%s\n' "$ssh_dir/id_deploy"
+            printf 'DEPLOY_KNOWN_HOSTS_FILE=%s\n' "$ssh_dir/known_hosts"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify server environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ssh -i "$DEPLOY_KEY_FILE" -p "$DEPLOY_PORT" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$DEPLOY_KNOWN_HOSTS_FILE" \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            'test -s /opt/apps/trade-scan/.env || { echo "ERROR: /opt/apps/trade-scan/.env is missing or empty" >&2; exit 1; }'
+
+      - name: Upload sources
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tar -czf - \
+            --exclude='./.git' \
+            --exclude='./.env' \
+            --exclude='./.venv' \
+            --exclude='./.idea' \
+            --exclude='./.DS_Store' \
+            --exclude='./.pytest_cache' \
+            --exclude='./.mypy_cache' \
+            --exclude='./.ruff_cache' \
+            --exclude='./__pycache__' \
+            --exclude='*/__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='*.egg-info' \
+            . | ssh -i "$DEPLOY_KEY_FILE" -p "$DEPLOY_PORT" \
+              -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes \
+              -o "UserKnownHostsFile=$DEPLOY_KNOWN_HOSTS_FILE" \
+              "$DEPLOY_USER@$DEPLOY_HOST" \
+              'mkdir -p /opt/apps/trade-scan && tar -xzf - -C /opt/apps/trade-scan'
+
+      - name: Build, migrate, start, and verify Docker Compose
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ssh -i "$DEPLOY_KEY_FILE" -p "$DEPLOY_PORT" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$DEPLOY_KNOWN_HOSTS_FILE" \
+            "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+
+          cd /opt/apps/trade-scan
+
+          if [[ ! -s .env ]]; then
+            echo "ERROR: .env is missing or empty" >&2
+            exit 1
+          fi
+
+          # Build application images without removing persistent volumes.
+          docker compose build api worker
+
+          # Apply database migrations before switching application containers.
+          docker compose run --rm --no-deps api alembic upgrade head
+
+          # Recreate changed application services; keep DB/Redis volumes and services.
+          docker compose up -d --no-deps api worker
+          docker compose up -d web db redis
+
+          # Wait for the API health endpoint inside the API container.
+          attempt=0
+          until docker compose exec -T api python -c \
+            'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=5)' \
+            >/dev/null 2>&1; do
+            attempt=$((attempt + 1))
+            if [[ "$attempt" -ge 30 ]]; then
+              docker compose ps
+              docker compose logs --tail=100 api worker web
+              echo "ERROR: Trade Scan API did not become healthy" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          # Confirm API and worker containers are running; web health is reported separately.
+          docker compose ps
+          api_state="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$(docker compose ps -q api)")"
+          worker_state="$(docker inspect --format='{{.State.Status}}' "$(docker compose ps -q worker)")"
+
+          [[ "$api_state" == "healthy" ]] || {
+            echo "ERROR: API state is $api_state" >&2
+            exit 1
+          }
+          [[ "$worker_state" == "running" ]] || {
+            echo "ERROR: worker state is $worker_state" >&2
+            exit 1
+          }
+
+          echo "Trade Scan deployment completed. API healthy; worker running."
+          REMOTE
