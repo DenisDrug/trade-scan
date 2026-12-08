@@ -151,6 +151,13 @@ jobs:
             exit 1
           fi
 
+          # Back up the database before migrations change the schema.
+          docker compose up -d --wait db
+          mkdir -p /root/backups/trade-scan
+          backup="/root/backups/trade-scan/pre-deploy-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+          docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip > "$backup"
+          echo "Database backup: $backup"
+
           # Build application images without removing persistent volumes.
           docker compose build api worker
 
