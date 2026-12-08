@@ -152,31 +152,31 @@ jobs:
           fi
 
           # Back up the database before migrations change the schema.
-          docker compose up -d --wait db
+          docker compose up -d --wait db </dev/null
           mkdir -p /root/backups/trade-scan
           backup="/root/backups/trade-scan/pre-deploy-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
-          docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip > "$backup"
+          docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' </dev/null | gzip > "$backup"
           echo "Database backup: $backup"
 
           # Build application images without removing persistent volumes.
-          docker compose build api worker
+          docker compose build api worker </dev/null
 
           # Apply database migrations before switching application containers.
-          docker compose run --rm --no-deps api alembic upgrade head
+          docker compose run --rm --no-deps -T api alembic upgrade head </dev/null
 
           # Recreate changed application services; keep DB/Redis volumes and services.
-          docker compose up -d --no-deps api worker
-          docker compose up -d web db redis
+          docker compose up -d --no-deps api worker </dev/null
+          docker compose up -d web db redis </dev/null
 
           # Wait for the API health endpoint inside the API container.
           attempt=0
           until docker compose exec -T api python -c \
             'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=5)' \
-            >/dev/null 2>&1; do
+            >/dev/null 2>&1 </dev/null; do
             attempt=$((attempt + 1))
             if [[ "$attempt" -ge 30 ]]; then
-              docker compose ps
-              docker compose logs --tail=100 api worker web
+              docker compose ps </dev/null
+              docker compose logs --tail=100 api worker web </dev/null
               echo "ERROR: Trade Scan API did not become healthy" >&2
               exit 1
             fi
@@ -184,7 +184,7 @@ jobs:
           done
 
           # Confirm API and worker containers are running; web health is reported separately.
-          docker compose ps
+          docker compose ps </dev/null
           api_state="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$(docker compose ps -q api)")"
           worker_state="$(docker inspect --format='{{.State.Status}}' "$(docker compose ps -q worker)")"
 
