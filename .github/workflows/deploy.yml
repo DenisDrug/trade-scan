@@ -186,19 +186,27 @@ jobs:
             sleep 2
           done
 
-          # Confirm API and worker containers are running; web health is reported separately.
+          # Wait for Docker healthchecks to settle after the container restart.
+          attempt=0
+          while true; do
+            api_state="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$(docker compose ps -q api)")"
+            worker_state="$(docker inspect --format='{{.State.Status}}' "$(docker compose ps -q worker)")"
+            web_state="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$(docker compose ps -q web)")"
+
+            if [[ "$api_state" == "healthy" && "$worker_state" == "running" && "$web_state" == "healthy" ]]; then
+              break
+            fi
+
+            attempt=$((attempt + 1))
+            if [[ "$attempt" -ge 30 ]]; then
+              docker compose ps </dev/null
+              docker compose logs --tail=100 api worker web </dev/null
+              echo "ERROR: containers did not become ready (api=$api_state worker=$worker_state web=$web_state)" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
           docker compose ps </dev/null
-          api_state="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$(docker compose ps -q api)")"
-          worker_state="$(docker inspect --format='{{.State.Status}}' "$(docker compose ps -q worker)")"
-
-          [[ "$api_state" == "healthy" ]] || {
-            echo "ERROR: API state is $api_state" >&2
-            exit 1
-          }
-          [[ "$worker_state" == "running" ]] || {
-            echo "ERROR: worker state is $worker_state" >&2
-            exit 1
-          }
-
-          echo "Trade Scan deployment completed. API healthy; worker running."
+          echo "Trade Scan deployment completed. API and web healthy; worker running."
           REMOTE
