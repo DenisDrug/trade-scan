@@ -2,9 +2,11 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import app.strategies.fibdiv.orchestrator as orchestrator
+from app.backtest.engine import BacktestConfig, evaluate_bar
 from app.strategies.contracts import StrategySignal
-from app.strategies.fibdiv.abcd import ABCDGrid, choose_b
+from app.strategies.fibdiv.abcd import ABCDGrid
 from app.strategies.fibdiv.orchestrator import (
+    FibDivReplayCache,
     _closed_countertrend_cross,
     _confirmed_impulse_pair,
     _countertrend_ray,
@@ -16,7 +18,7 @@ from app.strategies.fibdiv.orchestrator import (
     no_trade,
     serialize_signal,
 )
-from app.strategies.fibdiv.trend import Candle, Direction, Extremum, TrendState
+from app.strategies.fibdiv.trend import Candle, Direction, Extremum
 from app.strategies.fibdiv.trendlines import Ray, build_rays, daily_adjust
 from app.strategies.fibdiv.zones import EventType, ITEventTracker, TrendZones, zones_and_bias
 
@@ -257,7 +259,13 @@ def test_weekly_fallback_long_pipeline_with_exact_ohlcv_aggregation() -> None:
             replay.update(source_bar)
         if replay.direction is None:
             continue
-        candidates = build_rays(weekly[:cutoff + 1], replay.extrema, replay.direction, cutoff)
+        candidates = build_rays(
+            weekly[: cutoff + 1],
+            replay.extrema,
+            replay.direction,
+            cutoff,
+            replay.move_start.index if replay.move_start is not None else None,
+        )
         mapped = [ray for source in candidates
                   if (ray := _map_ray(source, weekly_rows, daily_rows[:day + 1], "1W", "1D"))]
         adjusted = daily_adjust(mapped, daily[:day + 1], candle.index)
@@ -476,31 +484,9 @@ def _hourly_candidate_rows() -> tuple[list[dict[str, object]], list[dict[str, ob
     return hourly_rows, desired_daily, start
 
 
-def test_hourly_weekly_candidate_captures_first_unavailable_ray_gate() -> None:
-    """Keep the requested 1H candidate deterministic and record its first gate."""
-    # Validate the requested weekly shape through the real automaton before
-    # constructing any OHLCV. Week 8 confirms the impulse formed at weeks 6/7.
-    weekly_shape = _HOURLY_WEEKLY_SHAPE
-    weekly_machine = orchestrator.TrendAutomaton()
-    weekly_bars = [
-        Candle(i, low, high, low, high) for i, (low, high) in enumerate(weekly_shape)
-    ]
-    weekly_updates = [weekly_machine.update(bar) for bar in weekly_bars]
-    assert weekly_updates[2].extrema[0].index == 0
-    assert weekly_updates[6].state == TrendState.DOWN
-    assert weekly_machine.direction == Direction.UP
-    impulse = _confirmed_impulse_pair(weekly_updates[8].extrema, Direction.UP, 8)
-    assert impulse is not None
-    assert [(point.index, point.price) for point in impulse] == [(6, 14), (7, 30)]
-    assert [(point.index, point.confirmation_index) for point in impulse] == [(6, 8), (7, 8)]
-    weekly_rays = build_rays(weekly_bars, weekly_machine.extrema, Direction.UP, 9)
-    assert weekly_rays
-    assert (weekly_rays[0].a.index, weekly_rays[0].a.price) == (0, 5)
-    assert (weekly_rays[0].b.index, weekly_rays[0].b.price) == (6, 14)
-    assert weekly_rays[0].value_at(9) == 18.5
-
+def test_hourly_candidate_without_confirmed_move_b_returns_ray_unavailable() -> None:
+    """A confirmed DOWN/UP flip starts a new move whose B is not confirmed yet."""
     hourly_rows, desired_daily, start = _hourly_candidate_rows()
-    post_bias_start = 64 * 24
     daily_rows = aggregate_hourly(hourly_rows)
     assert len(daily_rows) == len(desired_daily)
     for day, daily_bar in enumerate(daily_rows):
@@ -512,185 +498,44 @@ def test_hourly_weekly_candidate_captures_first_unavailable_ray_gate() -> None:
         assert daily_bar["close"] == constituent[-1]["close"]
         assert daily_bar["volume"] == sum(bar["volume"] for bar in constituent)
     weekly_rows = aggregate_weekly(daily_rows)
-    intended_weekly_rows = aggregate_weekly(desired_daily)
     assert len(weekly_rows) == 11
     assert weekly_rows[0]["low"] == 5
     assert weekly_rows[6]["low"] == 14
     assert weekly_rows[7]["high"] == 30
-    assert weekly_rows[7]["low"] == 17.5
-    for week in range(7):
-        assert {
-            field: weekly_rows[week][field]
-            for field in ("open", "high", "low", "close", "volume")
-        } == {
-            field: intended_weekly_rows[week][field]
-            for field in ("open", "high", "low", "close", "volume")
-        }
     assert daily_rows[63]["low"] == 18.5
-    assert daily_rows[63]["close"] > 5 + 9 * 63 / 42
-    assert all(
-        daily_rows[day]["close"] > 5 + 9 * day / 42
-        for day in range(64, len(daily_rows))
-    )
-    for week, weekly_bar in enumerate(weekly_rows):
-        start_ts = weekly_bar["timestamp"]
-        assert isinstance(start_ts, datetime)
-        constituent = daily_rows[week * 7 : week * 7 + 7]
-        assert weekly_bar["open"] == constituent[0]["open"]
-        assert weekly_bar["high"] == max(bar["high"] for bar in constituent)
-        assert weekly_bar["low"] == min(bar["low"] for bar in constituent)
-        assert weekly_bar["close"] == constituent[-1]["close"]
-        assert weekly_bar["volume"] == sum(bar["volume"] for bar in constituent)
 
-    # Mirror public analyze()'s causal HTF -> daily replay. The latest selected
-    # Buy event must be the rejection at daily index 63, when its close is known.
-    daily_candles = [orchestrator.candle_from_record(bar, i) for i, bar in enumerate(daily_rows)]
-    weekly_candles = [orchestrator.candle_from_record(bar, i) for i, bar in enumerate(weekly_rows)]
-    daily_tracker = ITEventTracker()
-    daily_events = []
-    for day, candle in enumerate(daily_candles):
-        daily_close = orchestrator._close_time(daily_rows[day]["timestamp"], "1D")
-        visible = [
-            i for i, bar in enumerate(weekly_rows)
-            if orchestrator._close_time(bar["timestamp"], "1W") <= daily_close
-        ]
-        if not visible:
-            continue
-        cutoff = visible[-1]
-        replay = orchestrator.TrendAutomaton()
-        for source_bar in weekly_candles[: cutoff + 1]:
-            replay.update(source_bar)
-        if replay.direction is None:
-            continue
-        candidates = build_rays(
-            weekly_candles[: cutoff + 1], replay.extrema, replay.direction, cutoff
-        )
-        mapped = [
-            ray for source in candidates
-            if (ray := _map_ray(source, weekly_rows, daily_rows[: day + 1], "1W", "1D"))
-        ]
-        adjusted = daily_adjust(mapped, daily_candles[: day + 1], candle.index)
-        if adjusted:
-            daily_events.extend(daily_tracker.update(adjusted, candle, "1D", candle.index))
-    eligible_buy_events = [
-        event for event in daily_events
-        if event.direction == "up"
-        and event.type in (EventType.REJECTION, EventType.BREAKOUT, EventType.BREAKOUT_CONFIRMED)
-        and (
-            event.type == EventType.REJECTION
-            or event.type == EventType.BREAKOUT_CONFIRMED
-            or event.confirmed
-        )
+    weekly_candles = [
+        orchestrator.candle_from_record(bar, i) for i, bar in enumerate(weekly_rows)
     ]
-    selected_bias_event = max(eligible_buy_events, key=lambda event: event.index)
-    assert selected_bias_event.type == EventType.REJECTION
-    assert selected_bias_event.index == 63
-
-    # Replay the same closed hourly correction through the real pivot machine.
-    correction_machine = orchestrator.TrendAutomaton()
-    correction_bars = [orchestrator.candle_from_record(bar, i) for i, bar in enumerate(hourly_rows)]
-    correction_start = 7 * 7 * 24 + 1
-    for bar in correction_bars[correction_start:]:
-        correction_machine.update(bar)
-    descending_highs = [
-        point.price for point in correction_machine.extrema
-        if point.kind == "high" and point.confirmed
-    ]
-    assert any(
-        left > right for left, right in zip(descending_highs, descending_highs[1:], strict=False)
-    )
-    impulse_candles = correction_bars[6 * 7 * 24 : 7 * 7 * 24 + 1]
-    last_trend = next(
-        (bar for bar in reversed(impulse_candles) if bar.close > bar.open), impulse_candles[-1]
-    )
-    correction_b = choose_b("long", last_trend, correction_bars[correction_start])
-    correction_grid = ABCDGrid("long", 14, correction_b)
-    causal_correction_machine = orchestrator.TrendAutomaton()
-    correction_trigger = None
-    correction_ray = None
-    for i in range(correction_start, len(correction_bars)):
-        bar = correction_bars[i]
-        causal_correction_machine.update(bar)
-        correction_grid.update_c(bar, correction_bars[: i + 1], aggressive=True)
-        correction_grid.on_target(bar.high)
-        ray = _countertrend_ray(causal_correction_machine.extrema, "long", i)
-        if ray is None or i <= ray.b.index:
-            continue
-        if _closed_countertrend_cross(ray, correction_bars[i - 1], bar, "long"):
-            correction_trigger, correction_ray = bar, ray
-            break
-    assert correction_grid.c is not None
-    assert correction_grid.c.price >= 14
-    assert correction_grid.state.value == "active"
-    assert correction_grid.target() is not None
-    assert correction_b == 30
-    assert correction_ray is not None
-    assert correction_ray.a.price > correction_ray.b.price
-    assert correction_trigger is not None
-    bias_close = orchestrator._close_time(daily_rows[63]["timestamp"], "1D")
-    pre_bias_trigger = correction_trigger
-    assert pre_bias_trigger.index == 1230
-    trigger_close = orchestrator._close_time(
-        hourly_rows[pre_bias_trigger.index]["timestamp"], "1H"
-    )
-    assert trigger_close < bias_close
-
-    # analyze() replays only post-bias closed candles. Confirm the fresh ray
-    # and trigger using the same real automaton and cross predicate.
-    correction_machine = orchestrator.TrendAutomaton()
-    post_bias_trigger = None
-    post_bias_ray = None
-    for i in range(post_bias_start, len(correction_bars)):
-        bar = correction_bars[i]
-        correction_machine.update(bar)
-        ray = _countertrend_ray(correction_machine.extrema, "long", i)
-        if ray is not None and i > ray.b.index and _closed_countertrend_cross(
-            ray, correction_bars[i - 1], bar, "long"
-        ):
-            post_bias_trigger, post_bias_ray = bar, ray
-            break
-    assert post_bias_trigger is not None
-    assert post_bias_ray is not None
-    assert post_bias_ray.a.price > post_bias_ray.b.price
-    assert post_bias_ray.b.confirmation_index is not None
-    assert post_bias_ray.b.confirmation_index >= post_bias_start
-    post_bias_close = orchestrator._close_time(
-        hourly_rows[post_bias_trigger.index]["timestamp"], "1H"
-    )
-    assert post_bias_close >= bias_close
-    assert post_bias_trigger.close <= 18.9
-    assert post_bias_trigger.index == post_bias_start + 7
+    machine = orchestrator.TrendAutomaton()
+    for bar in weekly_candles:
+        machine.update(bar)
+    assert machine.direction == Direction.UP
+    assert machine.move_start is not None
+    assert (machine.move_start.index, machine.move_start.price) == (6, 14)
+    # The old external ray anchored at the previous move's low (0, 5) is stale:
+    # the move that starts at (6, 14) has no confirmed B yet.
+    assert build_rays(
+        weekly_candles,
+        machine.extrema,
+        machine.direction,
+        len(weekly_candles) - 1,
+        machine.move_start.index,
+    ) == []
 
     result = analyze(
-        symbol="BTC/USDT", timeframe="1H",
-        candles={"1H": hourly_rows, "1D": daily_rows, "1W": weekly_rows}, deposit=1000,
-        risk_pct=0.01, now=start + timedelta(days=len(daily_rows) + 1),
+        symbol="BTC/USDT",
+        timeframe="1H",
+        candles={"1H": hourly_rows, "1D": daily_rows, "1W": weekly_rows},
+        deposit=1000,
+        risk_pct=0.01,
+        now=start + timedelta(days=len(daily_rows) + 1),
     )
-    # Public analyze() skips the pre-bias day 51 cross and accepts the fresh
-    # post-bias trigger. The fixture's deepest C is 17.5 (depth 0.78125),
-    # selecting the 0.786 mapping and producing D=34.32.
-    assert result["status"] == "trade", result
-    assert result["reason"] is None
-    trade = result["trade"]
-    assert trade["direction"] == "long"
-    assert trade["entry"] == 19.0
-    assert trade["sl"] == 14.0
-    assert trade["tp"] == [34.32]
-    assert trade["metadata"]["grid_a"] == 14.0
-    assert trade["metadata"]["grid_b"] == 30.0
-    assert trade["metadata"]["grid_c"] == 17.5
-    assert trade["metadata"]["c_depth"] == 0.78125
-    assert trade["metadata"]["d"] == 34.32
-    assert trade["metadata"]["trigger_index"] == 1547
-    assert result["risk"] == {
-        "accepted": True,
-        "rr": 3.064,
-        "position_size": 1.9774569903104606,
-        "risk_amount": 10.0,
-        "reason": None,
-        "fee_rate": 0.001,
-        "slippage_rate": 0.0005,
-    }
+    assert result["status"] == "no_trade"
+    assert result["reason"] == "ray_unavailable"
+    assert result["signal"]["metadata"]["trend_timeframe"] == "1W"
+    assert result["signal"]["metadata"]["trend_direction"] == "UP"
+    assert result["signal"]["metadata"]["closed_candles"]["1W"] == 11
 
 
 def _mirror_hourly_rows(rows: list[dict[str, object]], pivot: float) -> list[dict[str, object]]:
@@ -713,35 +558,46 @@ def _hourly_candles(hourly: list[dict[str, object]]) -> dict[str, list[dict[str,
     return {"1H": hourly, "1D": daily, "1W": aggregate_weekly(daily)}
 
 
-def test_public_analyze_accepts_mirrored_hourly_candidate_as_short() -> None:
-    """Unmocked short path: the mirrored 1H candidate yields the reflected long trade."""
+def test_replay_cache_matches_fresh_run_on_growing_frames() -> None:
+    hourly, _, _ = _hourly_candidate_rows()
+    frames = _hourly_candles(hourly)
+    config = BacktestConfig(
+        symbol="BTC/USDT", timeframe="1H", strategy="fibdiv", deposit=1000
+    )
+    cache = FibDivReplayCache()
+    indices = list(range(config.warmup_bars, len(hourly), 17)) + [len(hourly) - 1]
+    for index in indices:
+        cached = evaluate_bar(config, frames, index, cache)
+        fresh = evaluate_bar(config, frames, index)
+        assert cached == fresh, index
+    assert cache.symbol == "BTC/USDT" and cache.timeframe == "1H"
+
+
+def test_mirrored_hourly_candidate_waits_for_confirmed_move_b() -> None:
+    """Mirroring the fixture flips the trend but not the missing-B gate."""
     hourly, _, start = _hourly_candidate_rows()
     now = start + timedelta(days=len(hourly) // 24 + 1)
     pivot = 40.0
     long_result = analyze(
-        symbol="BTC/USDT", timeframe="1H", candles=_hourly_candles(hourly),
-        deposit=1000, risk_pct=0.01, now=now,
+        symbol="BTC/USDT",
+        timeframe="1H",
+        candles=_hourly_candles(hourly),
+        deposit=1000,
+        risk_pct=0.01,
+        now=now,
     )
     short_result = analyze(
-        symbol="BTC/USDT", timeframe="1H",
+        symbol="BTC/USDT",
+        timeframe="1H",
         candles=_hourly_candles(_mirror_hourly_rows(hourly, pivot)),
-        deposit=1000, risk_pct=0.01, now=now,
+        deposit=1000,
+        risk_pct=0.01,
+        now=now,
     )
-    assert long_result["status"] == "trade" and long_result["trade"]["direction"] == "long"
-    assert short_result["status"] == "trade" and short_result["trade"]["direction"] == "short"
-    long_trade, short_trade = long_result["trade"], short_result["trade"]
-    assert long_trade["entry"] == 19.0 and long_trade["sl"] == 14.0
-    assert long_trade["tp"] == [34.32]
-    assert abs(short_trade["entry"] - (pivot - long_trade["entry"])) < 1e-9
-    assert abs(short_trade["sl"] - (pivot - long_trade["sl"])) < 1e-9
-    assert len(short_trade["tp"]) == 1
-    assert abs(short_trade["tp"][0] - (pivot - long_trade["tp"][0])) < 1e-9
-    assert short_trade["metadata"]["trigger_index"] == long_trade["metadata"]["trigger_index"]
-    assert short_trade["metadata"]["c_depth"] == long_trade["metadata"]["c_depth"]
-    assert short_result["risk"]["accepted"]
-    assert abs(short_result["risk"]["rr"] - long_result["risk"]["rr"]) < 1e-9
-    # Fees and slippage scale with the entry price, so size is not mirror-invariant.
-    assert short_result["risk"]["position_size"] > 0
+    assert long_result["reason"] == "ray_unavailable"
+    assert short_result["reason"] == "ray_unavailable"
+    assert long_result["signal"]["metadata"]["trend_direction"] == "UP"
+    assert short_result["signal"]["metadata"]["trend_direction"] == "DOWN"
 
 
 def test_confirmed_impulse_pair_survives_unconfirmed_extension() -> None:
@@ -819,6 +675,7 @@ def test_public_analyze_accepts_long_and_short_and_ignores_open_trigger() -> Non
         def __init__(self) -> None:
             self.direction = None
             self.extrema = []
+            self.move_start = None
 
         def update(self, _bar):
             self.direction = Direction.UP if side == "long" else Direction.DOWN
@@ -827,6 +684,7 @@ def test_public_analyze_accepts_long_and_short_and_ignores_open_trigger() -> Non
                 if side == "long"
                 else [Extremum(0, 100, "high", True, 0), Extremum(1, 80, "low", True, 1)]
             )
+            self.move_start = self.extrema[0]
 
     for side in ("long", "short"):
         timestamps = [datetime(2024, 1, 1, tzinfo=UTC) + timedelta(hours=i) for i in range(169)]

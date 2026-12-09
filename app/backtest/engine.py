@@ -15,6 +15,7 @@ from app.backtest.walk_forward import walk_forward_metrics
 from app.config import settings
 from app.patterns.confirmations import detect_confirmations
 from app.strategies.fib_reaction import analyze as analyze_fib_reaction
+from app.strategies.fibdiv.orchestrator import FibDivReplayCache
 from app.strategies.fibdiv.orchestrator import analyze as analyze_fibdiv
 
 Strategy = Literal["fibdiv", "fib_reaction"]
@@ -169,6 +170,7 @@ def evaluate_bar(
     config: BacktestConfig,
     frames: Mapping[str, Sequence[Mapping[str, Any]]],
     index: int,
+    cache: FibDivReplayCache | None = None,
 ) -> dict[str, Any]:
     """Run the strategy at the close of the working bar at `index`.
 
@@ -194,6 +196,7 @@ def evaluate_bar(
             min_rr=config.min_rr,
             fee_rate=config.fee_rate,
             slippage_rate=config.slippage_rate,
+            cache=cache,
         )
     rows = [
         row
@@ -340,8 +343,9 @@ def run_backtest(
     rejections: list[SetupRejection] = []
     reason_counts: Counter[str] = Counter()
 
+    cache = FibDivReplayCache() if config.strategy == "fibdiv" else None
     for index in range(config.warmup_bars, bars):
-        result = evaluate_bar(config, frames, index)
+        result = evaluate_bar(config, frames, index, cache)
         if result.get("status") == "trade":
             signal = _trade_signal(result)
             if signal is not None:

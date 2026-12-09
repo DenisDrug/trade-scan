@@ -441,11 +441,103 @@ def test_all_wick_envelope_keeps_trending_series_with_shallow_interior_lows() ->
     for candle in candles:
         machine.update(candle)
     assert machine.direction == Direction.UP
-    rays = build_rays(candles, machine.extrema, machine.direction, len(candles) - 1)
+    assert machine.move_start is not None and machine.move_start.index == 0
+    rays = build_rays(
+        candles,
+        machine.extrema,
+        machine.direction,
+        len(candles) - 1,
+        machine.move_start.index,
+    )
     assert rays
     assert (rays[0].a.index, rays[0].a.price) == (0, 10)
     assert (rays[0].b.index, rays[0].b.price) == (3, 10.5)
     assert rays[0].b.confirmation_index == 5
+
+
+def test_move_start_keeps_original_a_across_same_direction_pullback() -> None:
+    # The trend never flips DOWN; the later confirmed higher low is a pullback,
+    # so A stays at the start of the move and the external support ray survives.
+    values = [
+        (10, 11.5), (11, 12.5), (12, 13.5), (10.5, 13), (11.5, 14),
+        (13, 15), (12, 14), (13, 15), (14, 16),
+    ]
+    candles = [bar(i, low, high) for i, (low, high) in enumerate(values)]
+    machine = TrendAutomaton()
+    for candle in candles:
+        machine.update(candle)
+    assert machine.direction == Direction.UP
+    assert machine.move_start is not None
+    assert (machine.move_start.index, machine.move_start.price) == (0, 10)
+    rays = build_rays(
+        candles, machine.extrema, machine.direction, len(candles) - 1,
+        machine.move_start.index,
+    )
+    assert [(ray.a.index, ray.b.index) for ray in rays] == [(0, 3), (3, 6)]
+    assert rays[0].b.confirmation_index == 5
+
+
+def test_move_start_resets_after_confirmed_direction_flip() -> None:
+    # The deep pullback confirms DOWN, then the reclaim confirms UP. The new
+    # move starts at the reversal low, so the old A-to-B ray must not reappear.
+    values = [
+        (5, 20), (15.5, 27), (16.5, 28), (17.5, 36), (16.5, 29),
+        (15.5, 27), (14, 26), (17.5, 30), (18.5, 31),
+    ]
+    candles = [bar(i, low, high) for i, (low, high) in enumerate(values)]
+    machine = TrendAutomaton()
+    for candle in candles:
+        machine.update(candle)
+    assert machine.direction == Direction.UP
+    assert machine.move_start is not None
+    assert machine.move_start.confirmed
+    assert (machine.move_start.index, machine.move_start.price) == (6, 14)
+    assert build_rays(
+        candles, machine.extrema, machine.direction, len(candles) - 1,
+        machine.move_start.index,
+    ) == []
+
+
+def test_move_start_uses_deeper_prior_low_extension() -> None:
+    # The down move's last low (index 7, 6.0) is deeper than the up pair's
+    # first low. It is the new move's A even though the automaton kept it as
+    # an unconfirmed extension; using the pair low would skip the real wick.
+    values = [
+        (12, 15), (14, 15.5), (12, 14), (10.5, 13.5), (8.5, 9.5), (7, 10),
+        (9, 11), (6, 9), (7.5, 8.5), (8, 10), (10, 12), (11, 13),
+    ]
+    candles = [bar(i, low, high) for i, (low, high) in enumerate(values)]
+    machine = TrendAutomaton()
+    for candle in candles:
+        machine.update(candle)
+    assert machine.direction == Direction.UP
+    assert machine.move_start is not None
+    assert (machine.move_start.index, machine.move_start.price) == (7, 6)
+    assert any(
+        point.kind == "low" and point.index == 7 and not point.confirmed
+        for point in machine.extrema
+    )
+
+
+def test_move_start_ignores_unconfirmed_low_left_in_extrema() -> None:
+    # The down move leaves an unconfirmed low at index 5. The reclaim confirms
+    # the low at index 7; the old fallback kept the unconfirmed extremum as A.
+    values = [
+        (12, 15), (14, 14.5), (12, 14), (10.5, 13.5), (8.5, 9.5), (7, 10),
+        (9, 11), (7, 9), (7.5, 8.5), (7, 8), (8, 11), (10, 11),
+    ]
+    candles = [bar(i, low, high) for i, (low, high) in enumerate(values)]
+    machine = TrendAutomaton()
+    for candle in candles:
+        machine.update(candle)
+    assert machine.direction == Direction.UP
+    assert machine.move_start is not None
+    assert machine.move_start.confirmed
+    assert (machine.move_start.index, machine.move_start.price) == (7, 7)
+    assert any(
+        point.kind == "low" and point.index == 5 and not point.confirmed
+        for point in machine.extrema
+    )
 
 
 def test_collinear_wick_extension_keeps_confirmed_b_ray() -> None:

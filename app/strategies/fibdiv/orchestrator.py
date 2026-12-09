@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -16,6 +17,7 @@ from app.strategies.fibdiv.trendlines import Ray, build_rays, daily_adjust
 from app.strategies.fibdiv.zones import (
     ITEventTracker,
     TrendEvent,
+    TrendZones,
     remove_stale_rays,
     zones_and_bias,
 )
@@ -237,6 +239,210 @@ def _closed_countertrend_cross(ray: Ray, previous: Candle, current: Candle, dire
 
 _HIGHER_TIMEFRAME = {"1H": "1D", "2H": "1D", "4H": "1D", "6H": "1D", "12H": "1D", "1D": "1W"}
 
+_FrameMarker = tuple[datetime, float, float, float, float]
+
+
+def _frame_marker(rows: Sequence[Mapping[str, Any]], length: int) -> _FrameMarker | None:
+    if length <= 0:
+        return None
+    row = rows[length - 1]
+    return (
+        row["timestamp"],
+        float(row["open"]),
+        float(row["high"]),
+        float(row["low"]),
+        float(row["close"]),
+    )
+
+
+@dataclass
+class FibDivReplayCache:
+    """Incremental daily/HTF replay reused across bar-by-bar backtest calls."""
+
+    symbol: str | None = None
+    timeframe: str | None = None
+    trend_tf: str | None = None
+    monthly_len: int = 0
+    weekly_len: int = 0
+    daily_len: int = 0
+    trend_len: int = 0
+    monthly_marker: _FrameMarker | None = None
+    weekly_marker: _FrameMarker | None = None
+    daily_marker: _FrameMarker | None = None
+    trend_marker: _FrameMarker | None = None
+    trend: TrendAutomaton = field(default_factory=TrendAutomaton)
+    replay_cutoff: int = -1
+    tracker: ITEventTracker = field(default_factory=ITEventTracker)
+    events: list[TrendEvent] = field(default_factory=list)
+    mapped: list[Ray] = field(default_factory=list)
+    ray_cache: dict[int, list[Ray]] = field(default_factory=dict)
+    final_len: int = -1
+    final_state: TrendAutomaton | None = None
+    final_impulses: dict[Direction, tuple[Extremum, Extremum]] = field(default_factory=dict)
+
+    def reset(self, symbol: str, timeframe: str, trend_tf: str) -> None:
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self.trend_tf = trend_tf
+        self.monthly_len = self.weekly_len = self.daily_len = self.trend_len = 0
+        self.monthly_marker = self.weekly_marker = None
+        self.daily_marker = self.trend_marker = None
+        self.trend = TrendAutomaton()
+        self.replay_cutoff = -1
+        self.tracker = ITEventTracker()
+        self.events = []
+        self.mapped = []
+        self.ray_cache = {}
+        self.final_len = -1
+        self.final_state = None
+        self.final_impulses = {}
+
+    def accepts(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        trend_tf: str,
+        monthly_rows: Sequence[Mapping[str, Any]],
+        weekly_rows: Sequence[Mapping[str, Any]],
+        trend_rows: Sequence[Mapping[str, Any]],
+        daily_rows: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        if (
+            self.symbol != symbol
+            or self.timeframe != timeframe
+            or self.trend_tf != trend_tf
+        ):
+            return False
+        checks = (
+            (monthly_rows, self.monthly_len, self.monthly_marker),
+            (weekly_rows, self.weekly_len, self.weekly_marker),
+            (trend_rows, self.trend_len, self.trend_marker),
+            (daily_rows, self.daily_len, self.daily_marker),
+        )
+        return all(
+            length <= len(rows) and _frame_marker(rows, length) == marker
+            for rows, length, marker in checks
+        )
+
+
+@dataclass(frozen=True)
+class _PreparedReplay:
+    state: TrendAutomaton
+    daily: list[Candle]
+    impulses: dict[Direction, tuple[Extremum, Extremum]]
+    active_events: list[TrendEvent]
+    zones: TrendZones | None
+
+
+def _prepare_replay(
+    cache: FibDivReplayCache,
+    *,
+    symbol: str,
+    timeframe: str,
+    trend_tf: str,
+    monthly_rows: Sequence[Mapping[str, Any]],
+    weekly_rows: Sequence[Mapping[str, Any]],
+    daily_rows: Sequence[Mapping[str, Any]],
+) -> _PreparedReplay:
+    trend_rows = weekly_rows if trend_tf == "1W" else monthly_rows
+    if not cache.accepts(
+        symbol=symbol,
+        timeframe=timeframe,
+        trend_tf=trend_tf,
+        monthly_rows=monthly_rows,
+        weekly_rows=weekly_rows,
+        trend_rows=trend_rows,
+        daily_rows=daily_rows,
+    ):
+        cache.reset(symbol, timeframe, trend_tf)
+    processed_daily = cache.daily_len
+    previous_trend_len = cache.trend_len
+    if processed_daily >= len(daily_rows) and len(trend_rows) > previous_trend_len:
+        # A newer HTF bar arrived without a new daily bar; rebuild the daily
+        # event replay so the new cutoff is evaluated causally.
+        cache.reset(symbol, timeframe, trend_tf)
+        processed_daily = 0
+    cache.monthly_len, cache.monthly_marker = len(monthly_rows), _frame_marker(
+        monthly_rows, len(monthly_rows)
+    )
+    cache.weekly_len, cache.weekly_marker = len(weekly_rows), _frame_marker(
+        weekly_rows, len(weekly_rows)
+    )
+    cache.daily_len, cache.daily_marker = len(daily_rows), _frame_marker(
+        daily_rows, len(daily_rows)
+    )
+    cache.trend_len, cache.trend_marker = len(trend_rows), _frame_marker(
+        trend_rows, len(trend_rows)
+    )
+    trend_bars = _models(trend_rows)
+    trend_closes = [_close_time(row["timestamp"], trend_tf) for row in trend_rows]
+    daily = _models(daily_rows)
+    # Process only newly closed daily bars. The HTF automaton advances with the
+    # daily cutoff and its rays are built once per trend bar, which keeps a long
+    # bar-by-bar replay linear instead of rescanning the whole history every bar.
+    for d_i in range(processed_daily, len(daily)):
+        daily_close = _close_time(daily_rows[d_i]["timestamp"], "1D")
+        cutoff = bisect_right(trend_closes, daily_close) - 1
+        while cache.replay_cutoff < cutoff:
+            cache.replay_cutoff += 1
+            cache.trend.update(trend_bars[cache.replay_cutoff])
+        if cache.trend.direction is None:
+            continue
+        rays = cache.ray_cache.get(cutoff)
+        if rays is None:
+            move_start = cache.trend.move_start
+            rays = build_rays(
+                trend_bars,
+                cache.trend.extrema,
+                cache.trend.direction,
+                cutoff,
+                move_start.index if move_start is not None else None,
+            )
+            cache.ray_cache[cutoff] = rays
+        causal: list[Ray] = []
+        for ray in rays:
+            mapped_ray = _map_ray(
+                ray, trend_rows, daily_rows[: d_i + 1], trend_tf, "1D"
+            )
+            if mapped_ray is not None:
+                causal.append(mapped_ray)
+        adjusted = daily_adjust(causal, daily[: d_i + 1], daily[d_i].index)
+        # Reset to the current replay: a direction change or the end of the
+        # visible envelope must not keep rays from an earlier HTF state.
+        cache.mapped = remove_stale_rays(
+            adjusted, daily[: d_i + 1], daily[d_i].close, daily[d_i].index
+        )
+        if cache.mapped:
+            cache.events.extend(
+                cache.tracker.update(cache.mapped, daily[d_i], "1D", daily[d_i].index)
+            )
+    if cache.final_state is None or cache.final_len != len(trend_bars):
+        state = TrendAutomaton()
+        impulses: dict[Direction, tuple[Extremum, Extremum]] = {}
+        for bar in trend_bars:
+            state.update(bar)
+            if state.direction is not None:
+                pair = _confirmed_impulse_pair(state.extrema, state.direction, bar.index)
+                if pair is not None:
+                    impulses[state.direction] = pair
+        cache.final_state = state
+        cache.final_impulses = impulses
+        cache.final_len = len(trend_bars)
+    state = cache.final_state
+    current_ray_keys = {(ray.a.index, ray.b.index) for ray in cache.mapped}
+    active_events = [
+        event
+        for event in cache.events
+        if (event.ray.a.index, event.ray.b.index) in current_ray_keys
+    ]
+    zones = (
+        zones_and_bias(cache.mapped, daily[-1].close, daily[-1].index, active_events)
+        if daily and cache.mapped
+        else None
+    )
+    return _PreparedReplay(state, daily, cache.final_impulses, active_events, zones)
+
 
 def _resume_after_break(
     *,
@@ -325,6 +531,7 @@ def analyze(
     min_rr: float | None = None,
     fee_rate: float | None = None,
     slippage_rate: float | None = None,
+    cache: FibDivReplayCache | None = None,
 ) -> dict[str, Any]:
     risk_min_rr = settings.default_min_rr if min_rr is None else min_rr
     risk_fee_rate = settings.default_fee_rate if fee_rate is None else fee_rate
@@ -344,69 +551,29 @@ def analyze(
     work_rows = selected[timeframe]
     work = _models(work_rows)
     monthly_rows, daily_rows = selected["1M"], selected["1D"]
-    monthly, daily = _models(monthly_rows), _models(daily_rows)
-    fallback = len(monthly) < 3
+    fallback = len(monthly_rows) < 3
     trend_tf = "1W" if fallback else "1M"
     trend_rows = selected[trend_tf]
-    trend_bars = _models(trend_rows)
-    state = TrendAutomaton()
-    confirmed_impulses: dict[Direction, tuple[Extremum, Extremum]] = {}
-    for bar in trend_bars:
-        state.update(bar)
-        if state.direction is not None:
-            pair = _confirmed_impulse_pair(state.extrema, state.direction, bar.index)
-            if pair is not None:
-                confirmed_impulses[state.direction] = pair
+    replay_cache = cache if cache is not None else FibDivReplayCache()
+    prepared = _prepare_replay(
+        replay_cache,
+        symbol=symbol,
+        timeframe=timeframe,
+        trend_tf=trend_tf,
+        monthly_rows=monthly_rows,
+        weekly_rows=selected["1W"],
+        daily_rows=daily_rows,
+    )
+    state = prepared.state
     if state.direction is None or not state.extrema:
         return no_trade(
             "impulse_not_confirmed", timeframe=timeframe, metadata={"trend_timeframe": trend_tf}
         )
     direction: Literal["long", "short"] = "long" if state.direction == Direction.UP else "short"
     expected_bias = "Buy" if direction == "long" else "Sell"
-    # Replay HTF and daily events in chronological order. Daily anchors are explicitly
-    # mapped from timestamp to local daily indices; events are consumed only after confirmation.
-    daily_tracker = ITEventTracker()
-    events: list[TrendEvent] = []
-    mapped: list[Ray] = []
-    # Reconstruct HTF state as of each daily close. A pivot is unavailable until
-    # its confirmation candle has itself closed and can be mapped into daily time.
-    for d_i, bar in enumerate(daily):
-        daily_close = _close_time(daily_rows[d_i]["timestamp"], "1D")
-        available = [
-            i
-            for i, row in enumerate(trend_rows)
-            if _close_time(row["timestamp"], trend_tf) <= daily_close
-        ]
-        if not available:
-            continue
-        cutoff = available[-1]
-        replay = TrendAutomaton()
-        for source_bar in trend_bars[: cutoff + 1]:
-            replay.update(source_bar)
-        if replay.direction is None:
-            continue
-        rays = build_rays(trend_bars[: cutoff + 1], replay.extrema, replay.direction, cutoff)
-        causal: list[Ray] = []
-        for ray in rays:
-            mapped_ray = _map_ray(ray, trend_rows, daily_rows[: d_i + 1], trend_tf, "1D")
-            if mapped_ray is not None:
-                causal.append(mapped_ray)
-        adjusted = daily_adjust(causal, daily[: d_i + 1], bar.index)
-        # Reset to the current replay: a direction change or the end of the
-        # visible envelope must not keep rays from an earlier HTF state.
-        mapped = remove_stale_rays(adjusted, daily[: d_i + 1], bar.close, bar.index)
-        if mapped:
-            events.extend(daily_tracker.update(mapped, bar, "1D", bar.index))
-    # Events from rays that the latest replay removed must not keep the old bias.
-    current_ray_keys = {(ray.a.index, ray.b.index) for ray in mapped}
-    active_events = [
-        event for event in events if (event.ray.a.index, event.ray.b.index) in current_ray_keys
-    ]
-    zones = (
-        zones_and_bias(mapped, daily[-1].close, daily[-1].index, active_events)
-        if daily and mapped
-        else None
-    )
+    daily = prepared.daily
+    active_events = prepared.active_events
+    zones = prepared.zones
     if zones is None:
         return no_trade(
             "ray_unavailable",
@@ -447,7 +614,7 @@ def analyze(
     )
 
     # Bootstrap the latest confirmed impulse extrema in the selected direction.
-    impulse_pair = confirmed_impulses.get(state.direction)
+    impulse_pair = prepared.impulses.get(state.direction)
     if impulse_pair is None:
         return no_trade("impulse_not_confirmed", timeframe=timeframe)
     a_point, b_point = impulse_pair
@@ -486,7 +653,9 @@ def analyze(
         for i in range(cycle_start, len(work)):
             bar = work[i]
             correction_state.update(bar)
-            grid.update_c(bar, work[: i + 1], aggressive=True)
+            # The three-candle C rule only needs the current closed bar's
+            # neighbours; passing the full prefix made a bar-by-bar backtest cubic.
+            grid.update_c(bar, work[max(0, i - 2) : i + 1], aggressive=True)
             if grid.state.value != "active":
                 broke_at = i
                 break

@@ -96,7 +96,11 @@ def _envelope(
 
 
 def build_rays(
-    candles: Sequence[Candle], extrema: Sequence[Extremum], direction: Direction, as_of_index: int
+    candles: Sequence[Candle],
+    extrema: Sequence[Extremum],
+    direction: Direction,
+    as_of_index: int,
+    start_index: int | None = None,
 ) -> list[Ray]:
     """Build the current trend's envelope from all wicks, gated by confirmed B pivots."""
     candles = [c for c in candles if c.index <= as_of_index]
@@ -113,10 +117,15 @@ def build_rays(
         and point.confirmation_index is not None
         and point.confirmation_index <= as_of_index
     }
-    # A is the global extreme of the move; earlier candles cannot be a support
-    # edge of the current direction. This also removes descending artifacts at
-    # the left edge of the loaded history.
-    if direction == Direction.UP:
+    # A is the start of the current move, passed by the trend automaton. Anchoring
+    # on the whole loaded history would put A in an old move and usually leave it
+    # unmappable to the shorter daily window. A later wick that undercuts A resets
+    # the hull, matching the stale-ray rule.
+    if start_index is not None:
+        if start_index not in positions:
+            return []
+        start = positions[start_index]
+    elif direction == Direction.UP:
         start = min(range(len(candles)), key=lambda i: (candles[i].low, candles[i].index))
     else:
         start = max(range(len(candles)), key=lambda i: (candles[i].high, -candles[i].index))

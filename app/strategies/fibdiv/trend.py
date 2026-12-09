@@ -64,6 +64,7 @@ class TrendAutomaton:
     candles: list[Candle] = field(default_factory=list)
     extrema: list[Extremum] = field(default_factory=list)
     state: TrendState = TrendState.SEEKING_UP
+    move_start: Extremum | None = None
 
     def update(self, candle: Candle) -> TrendUpdate:
         if self.candles and candle.index <= self.candles[-1].index:
@@ -77,22 +78,47 @@ class TrendAutomaton:
         down_pair = self._pending("down")
         if up_pair:
             first, second = up_pair
-            self._confirm(Extremum(first.index, first.low, "low", confirmation_index=candle.index))
+            prior = self.extrema[-1] if self.extrema else None
+            low = Extremum(first.index, first.low, "low", confirmation_index=candle.index)
+            self._confirm(low)
             self._confirm(
                 Extremum(second.index, second.high, "high", confirmation_index=candle.index)
             )
             changed, recalculated = self.direction != Direction.UP, self.direction == Direction.DOWN
             self.direction, self.state = Direction.UP, TrendState.UP
+            if changed or self.move_start is None or self.move_start.kind != "low":
+                # The prior low may be a deeper extension of the completed down
+                # move; it is the current up move's A even when its pivot was
+                # never separately confirmed.
+                self.move_start = (
+                    prior
+                    if prior is not None
+                    and prior.kind == "low"
+                    and prior.price < low.price
+                    else low
+                )
+            elif low.price < self.move_start.price:
+                self.move_start = low
         elif down_pair:
             first, second = down_pair
-            self._confirm(
-                Extremum(first.index, first.high, "high", confirmation_index=candle.index)
-            )
+            prior = self.extrema[-1] if self.extrema else None
+            high = Extremum(first.index, first.high, "high", confirmation_index=candle.index)
+            self._confirm(high)
             self._confirm(
                 Extremum(second.index, second.low, "low", confirmation_index=candle.index)
             )
             changed, recalculated = self.direction != Direction.DOWN, self.direction == Direction.UP
             self.direction, self.state = Direction.DOWN, TrendState.DOWN
+            if changed or self.move_start is None or self.move_start.kind != "high":
+                self.move_start = (
+                    prior
+                    if prior is not None
+                    and prior.kind == "high"
+                    and prior.price > high.price
+                    else high
+                )
+            elif high.price > self.move_start.price:
+                self.move_start = high
         elif self.direction == Direction.UP:
             self.state = TrendState.SEEKING_DOWN
             self._extend("high", candle)
